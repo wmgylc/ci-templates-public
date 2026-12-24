@@ -1,0 +1,3514 @@
+name: Reusable PR Quality Gate
+
+on:
+  workflow_call:
+    inputs:
+      test_command:
+        description: "Explicit test/lint/build command to run. Auto-detected when empty."
+        required: false
+        type: string
+        default: ""
+
+      light_mode:
+        description: "Skip the diff size limit and Open Code Review."
+        required: false
+        type: boolean
+        default: false
+      working_directory:
+        description: "Subdirectory to run tests in (defaults to repo root)."
+        required: false
+        type: string
+        default: "."
+      checkout_submodules:
+        description: "Checkout git submodules recursively during test."
+        required: false
+        type: boolean
+        default: false
+      python_version:
+        description: "Python version when setup_python or setup_uv is enabled."
+        required: false
+        type: string
+        default: "3.11"
+      setup_python:
+        description: "Set up Python environment."
+        required: false
+        type: boolean
+        default: false
+      cache_pip:
+        description: "Cache pip downloads using the dependency file below."
+        required: false
+        type: boolean
+        default: false
+      pip_cache_dependency_path:
+        description: "Dependency file used to key the pip download cache."
+        required: false
+        type: string
+        default: "requirements.txt"
+      setup_uv:
+        description: "Install uv (also sets up Python)."
+        required: false
+        type: boolean
+        default: false
+      node_version:
+        description: "Node.js version when setup_node or setup_pnpm is enabled."
+        required: false
+        type: string
+        default: "22"
+      setup_node:
+        description: "Set up Node.js environment."
+        required: false
+        type: boolean
+        default: false
+      setup_pnpm:
+        description: "Install pnpm (also sets up Node.js)."
+        required: false
+        type: boolean
+        default: false
+      pnpm_version:
+        description: "pnpm version when setup_pnpm is enabled."
+        required: false
+        type: string
+        default: "9"
+      setup_rust:
+        description: "Install Rust stable toolchain."
+        required: false
+        type: boolean
+        default: false
+      setup_php:
+        description: "Set up PHP environment."
+        required: false
+        type: boolean
+        default: false
+      php_version:
+        description: "PHP version when setup_php is enabled."
+        required: false
+        type: string
+        default: "8.3"
+      setup_lua:
+        description: "Ensure Lua 5.1 runtime is installed for tests and log probes."
+        required: false
+        type: boolean
+        default: false
+      max_diff_lines:
+        description: "Max non-lockfile changed lines per PR (0 disables)."
+        required: false
+        type: number
+        default: 1500
+      max_changed_files:
+        description: "Max non-lockfile changed files per PR (0 disables)."
+        required: false
+        type: number
+        default: 20
+      enforce_single_pr:
+        description: "Block opening a new PR when an earlier open PR exists or when replacing a recently closed unmerged PR (bypass with allow-new-pr label)."
+        required: false
+        type: boolean
+        default: true
+      protected_paths:
+        description: "Comma-separated path prefixes blocked unless PR has label allow-protected-paths (.github/workflows/ is always included by default)."
+        required: false
+        type: string
+        default: ".github/workflows/"
+      require_deploy_script:
+        description: "Deprecated (no-op): tracked regular deploy.sh at repository root is always required for all repositories and cannot be disabled."
+        required: false
+        type: boolean
+        default: true
+      require_log_contract:
+        description: "Require unified .log-contract.json and runtime log probe (false is only allowed for pure config-only repositories with zero runtime source files)."
+        required: false
+        type: boolean
+        default: true
+      ocr_enabled:
+        description: "Run code review on the PR diff."
+        required: false
+        type: boolean
+        default: true
+      ocr_engine:
+        description: "Code review engine: fast (static log rules + concurrent single-shot direct review) or open-code-review (legacy rollback fallback)."
+        required: false
+        type: string
+        default: "fast"
+      ocr_fast_max_rounds:
+        description: "Max LLM rounds per file for fast engine (1=strict single-shot, 2=1 bounded follow-up on code files)."
+        required: false
+        type: string
+        default: "1"
+      ocr_model:
+        description: "LLM model passed to Open Code Review."
+        required: false
+        type: string
+        default: "deepseek/deepseek-v4.1-flash"
+      ocr_language:
+        description: "Review comment language."
+        required: false
+        type: string
+        default: "Chinese"
+      ocr_fail_severities:
+        description: "Comma-separated OCR severities that fail the gate (e.g. critical,high). Empty = comment only."
+        required: false
+        type: string
+        default: "critical,high"
+      ocr_max_tokens_budget:
+        description: "Token budget cap per PR review."
+        required: false
+        type: string
+        default: "1000000"
+      ocr_effort:
+        description: "OCR effort preset: low, medium, high."
+        required: false
+        type: string
+        default: "low"
+      ocr_reasoning_effort:
+        description: "Reasoning depth sent to OpenAI-compatible OCR LLM (minimal, low, medium, high, max; empty = provider default)."
+        required: false
+        type: string
+        default: "low"
+      ocr_extra_body:
+        description: "Extra JSON merged into OCR LLM requests (default enables streaming, caps single-turn output at 16384 tokens, and drops the ineffective thinking-disabled flag)."
+        required: false
+        type: string
+        default: '{"stream": true, "max_tokens": 16384}'
+      ocr_llm_timeout:
+        description: "Single LLM request timeout in seconds passed to OpenCodeReview."
+        required: false
+        type: string
+        default: "420"
+      ocr_review_concurrency:
+        description: "Number of files or file groups reviewed concurrently."
+        required: false
+        type: string
+        default: "8"
+      ocr_checkpoint_range:
+        description: "Enable cross-push checkpoints so follow-up commits only review <checkpoint>..<head> (falls back to full PR range when unsure)."
+        required: false
+        type: string
+        default: "true"
+      ocr_review_scope:
+        description: "Review policy scope: full (default, includes security review and heuristics) or logic (bug/performance/maintainability only; keeps deterministic security baselines)."
+        required: false
+        type: string
+        default: "full"
+      auto_merge:
+        description: "Auto squash-merge PR via git-deploy-gateway after all gate checks pass."
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      OCR_LLM_URL:
+        description: "OpenAI-compatible LLM endpoint URL for OCR."
+        required: false
+      OCR_LLM_AUTH_TOKEN:
+        description: "API key/token for OCR LLM endpoint."
+        required: false
+      BARK_PUSH_URL:
+        description: "Deprecated (unused in pr-gate.yml): kept for backward compatibility with caller workflows; stale PR failure alerts are sent by stale-pr-alert.yml."
+        required: false
+      DEPLOY_GATEWAY_URL:
+        description: "Optional full HTTPS deploy endpoint URL used to derive /pr/auto-merge."
+        required: false
+      DEPLOY_GATEWAY_TOKEN:
+        description: "Optional Bearer token for git-deploy-gateway auto-merge."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test
+    runs-on: ${{ vars.OCR_RUNNER == 'ephemeral' && fromJSON(format('["self-hosted","Linux","X64","codex-ocr-ephemeral","codex-ocr-job-{0}-{1}-test"]', github.run_id, github.run_attempt)) || vars.OCR_RUNNER == 'self-hosted' && fromJSON('["self-hosted","Linux","X64","codex-ocr"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: ${{ inputs.checkout_submodules && 'recursive' || 'false' }}
+
+      - name: Set up Python
+        if: ${{ inputs.setup_python || inputs.setup_uv }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+          cache: ${{ inputs.cache_pip && runner.environment != 'self-hosted' && 'pip' || '' }}
+          cache-dependency-path: ${{ inputs.pip_cache_dependency_path }}
+
+      - name: Set up uv
+        if: ${{ inputs.setup_uv }}
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up pnpm
+        if: ${{ inputs.setup_pnpm }}
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ inputs.pnpm_version }}
+
+      - name: Set up Node.js
+        if: ${{ inputs.setup_node || inputs.setup_pnpm }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Set up Rust
+        if: ${{ inputs.setup_rust }}
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up PHP
+        if: ${{ inputs.setup_php }}
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ inputs.php_version }}
+
+      - name: Set up Lua
+        if: ${{ inputs.setup_lua }}
+        run: |
+          set -euo pipefail
+          if ! command -v lua >/dev/null 2>&1 && ! command -v lua5.1 >/dev/null 2>&1; then
+            if [ "$(id -u)" -eq 0 ]; then
+              apt-get update -qq
+              apt-get install -y -qq lua5.1
+            elif command -v sudo >/dev/null 2>&1; then
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq lua5.1
+            else
+              if ! command -v dpkg-deb >/dev/null 2>&1; then
+                echo "::error::dpkg-deb is required to install Lua without root or sudo."
+                exit 1
+              fi
+              BASE_TMP="${RUNNER_TEMP:-$(mktemp -d)}"
+              LUA_STAGE="$(mktemp -d "${BASE_TMP%/}/setup-lua.XXXXXX")"
+              APT_WORK="$LUA_STAGE/apt"
+              LUA_ROOT="$LUA_STAGE/root"
+              mkdir -p "$APT_WORK/lists/partial" "$APT_WORK/archives/partial" "$LUA_ROOT/bin"
+              : > "$APT_WORK/status"
+              APT_OPTS=(
+                -o "Dir::State=$APT_WORK"
+                -o "Dir::State::lists=$APT_WORK/lists"
+                -o "Dir::State::status=$APT_WORK/status"
+                -o "Dir::Cache=$APT_WORK"
+                -o "Dir::Cache::archives=$APT_WORK/archives"
+                -o "Debug::NoLocking=1"
+              )
+              apt-get "${APT_OPTS[@]}" update -qq
+              (
+                cd "$APT_WORK"
+                apt-get "${APT_OPTS[@]}" download lua5.1 liblua5.1-0 libreadline8t64 >/dev/null 2>&1 \
+                  || apt-get "${APT_OPTS[@]}" download lua5.1 liblua5.1-0 libreadline8 >/dev/null 2>&1 \
+                  || apt-get "${APT_OPTS[@]}" download lua5.1 liblua5.1-0
+              )
+              for deb in "$APT_WORK"/*.deb; do
+                [ -f "$deb" ] || continue
+                dpkg-deb -x "$deb" "$LUA_ROOT"
+              done
+              if [ ! -x "$LUA_ROOT/usr/bin/lua5.1" ]; then
+                echo "::error::Failed to extract lua5.1 binary into $LUA_ROOT."
+                exit 1
+              fi
+              LIB_DIRS=""
+              for d in "$LUA_ROOT/usr/lib" "$LUA_ROOT/usr/lib/"* "$LUA_ROOT/lib" "$LUA_ROOT/lib/"*; do
+                if [ -d "$d" ]; then
+                  LIB_DIRS="${LIB_DIRS:+$LIB_DIRS:}$d"
+                fi
+              done
+              for bin_name in lua lua5.1; do
+                printf '#!/usr/bin/env bash\nset -euo pipefail\nLD_LIBRARY_PATH="%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" exec "%s/usr/bin/lua5.1" "$@"\n' \
+                  "$LIB_DIRS" "$LUA_ROOT" > "$LUA_ROOT/bin/$bin_name"
+                chmod +x "$LUA_ROOT/bin/$bin_name"
+              done
+              if [ -n "${GITHUB_PATH:-}" ]; then
+                echo "$LUA_ROOT/bin" >> "$GITHUB_PATH"
+              fi
+              export PATH="$LUA_ROOT/bin:$PATH"
+            fi
+          fi
+          if command -v lua >/dev/null 2>&1; then
+            lua -v
+          else
+            lua5.1 -v
+          fi
+
+      - name: Run deterministic checks
+        env:
+          CUSTOM_CMD: ${{ inputs.test_command }}
+        run: |
+          set -euo pipefail
+          if [ -n "$CUSTOM_CMD" ]; then
+            echo "Running configured command: $CUSTOM_CMD"
+            eval "$CUSTOM_CMD"
+            exit 0
+          fi
+          if [ -f "uv.lock" ]; then
+            uv sync --frozen || uv sync
+            uv run pytest
+          elif [ -f "pyproject.toml" ]; then
+            python -m pip install -e ".[dev]" || python -m pip install -e .
+            pytest
+          elif [ -f "pnpm-lock.yaml" ]; then
+            pnpm install --frozen-lockfile
+            pnpm test
+          elif [ -f "package-lock.json" ]; then
+            npm ci
+            npm test
+          elif [ -f "Cargo.toml" ]; then
+            cargo test
+          else
+            echo "::error::No test_command provided and no known project manifest detected."
+            exit 1
+          fi
+
+      - name: Verify log contract probe
+        if: ${{ inputs.require_log_contract && !inputs.light_mode && github.event_name == 'pull_request' }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, secrets, subprocess, sys
+
+          contract_path = os.path.join(os.getcwd(), ".log-contract.json")
+          if not os.path.isfile(contract_path):
+              print("::error::Missing .log-contract.json in working directory.")
+              sys.exit(1)
+
+          try:
+              with open(contract_path, "r", encoding="utf-8") as fh:
+                  contract = json.load(fh)
+          except Exception as exc:
+              print(f"::error::Invalid .log-contract.json ({type(exc).__name__}): {exc}")
+              sys.exit(1)
+
+          probe_cmd = contract.get("probe_command") if isinstance(contract, dict) else None
+          if not isinstance(probe_cmd, str) or not probe_cmd.strip():
+              print("::error::.log-contract.json missing non-empty string 'probe_command'.")
+              sys.exit(1)
+
+          service_name = f"ci-probe-{secrets.token_hex(4)}"
+          trace_id = f"trace-{secrets.token_hex(6)}"
+          env = os.environ.copy()
+          env["LOG_SERVICE_NAME"] = service_name
+          env["LOG_PROBE_TRACE_ID"] = trace_id
+
+          try:
+              proc = subprocess.run(
+                  probe_cmd,
+                  shell=True,
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  timeout=60,
+                  check=False,
+              )
+          except subprocess.TimeoutExpired:
+              print("::error::Log contract probe_command timed out after 60s.")
+              sys.exit(1)
+
+          if proc.returncode != 0:
+              print(f"::error::Log contract probe_command exited with code {proc.returncode}.")
+              if proc.stdout:
+                  print(proc.stdout)
+              sys.exit(1)
+
+          lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+          if len(lines) < 2:
+              print(f"::error::Log contract probe must emit at least 2 non-empty JSON lines, got {len(lines)}.")
+              sys.exit(1)
+
+          leak_patterns = [
+              ("bearer_token", re.compile(r"Bearer\s+\S+")),
+              ("github_token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})\b")),
+              ("api_sk_token", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}\b")),
+              ("private_key", re.compile(r"PRIVATE KEY")),
+              ("bark_url", re.compile(r"api\.day\.app/\S+")),
+              ("kv_secret", re.compile(r"(?:password|token|secret)\s*=\s*\S+", re.I)),
+          ]
+          event_re = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+          allowed_levels = {"info", "warn", "error", "critical"}
+          has_info = False
+          has_error = False
+          errors = []
+
+          for idx, raw in enumerate(lines, start=1):
+              for lname, lre in leak_patterns:
+                  if lre.search(raw):
+                      errors.append(f"Line {idx} leaked sensitive credential pattern [{lname}].")
+              try:
+                  rec = json.loads(raw)
+              except json.JSONDecodeError as exc:
+                  errors.append(f"Line {idx} is not valid JSON ({exc}): {raw[:120]}")
+                  continue
+              if not isinstance(rec, dict):
+                  errors.append(f"Line {idx} must be a JSON object.")
+                  continue
+
+              ts = rec.get("ts")
+              if not isinstance(ts, str) or not ts.strip():
+                  errors.append(f"Line {idx} missing valid string 'ts'.")
+              else:
+                  try:
+                      dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                      if dt.tzinfo is None or dt.utcoffset() != datetime.timedelta(0):
+                          errors.append(f"Line {idx} 'ts' must be UTC ISO-8601: {ts!r}")
+                  except ValueError:
+                      errors.append(f"Line {idx} 'ts' is not valid ISO-8601: {ts!r}")
+
+              level = rec.get("level")
+              if level not in allowed_levels:
+                  errors.append(f"Line {idx} invalid 'level': {level!r}")
+
+              if rec.get("service") != service_name:
+                  errors.append(f"Line {idx} 'service' ({rec.get('service')!r}) != injected LOG_SERVICE_NAME ({service_name!r}).")
+
+              if rec.get("trace_id") != trace_id:
+                  errors.append(f"Line {idx} 'trace_id' ({rec.get('trace_id')!r}) != injected LOG_PROBE_TRACE_ID ({trace_id!r}).")
+
+              event = rec.get("event")
+              if not isinstance(event, str) or not event_re.fullmatch(event):
+                  errors.append(f"Line {idx} invalid 'event': {event!r}")
+
+              msg = rec.get("msg")
+              if not isinstance(msg, str) or not msg.strip():
+                  errors.append(f"Line {idx} missing non-empty string 'msg'.")
+
+              if level == "info":
+                  has_info = True
+              if level == "error":
+                  has_error = True
+                  err_type = rec.get("error_type")
+                  if not isinstance(err_type, str) or not err_type.strip():
+                      errors.append(f"Line {idx} error record missing non-empty string 'error_type'.")
+
+          if not has_info:
+              errors.append("Probe output must include at least 1 'info' record.")
+          if not has_error:
+              errors.append("Probe output must include at least 1 'error' record.")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+          print(f"Log contract probe passed ({len(lines)} records, service={service_name}, trace_id={trace_id}).")
+          PY
+
+  gate:
+    name: gate
+    runs-on: ${{ vars.OCR_RUNNER == 'ephemeral' && fromJSON(format('["self-hosted","Linux","X64","codex-ocr-ephemeral","codex-ocr-job-{0}-{1}-gate"]', github.run_id, github.run_attempt)) || vars.OCR_RUNNER == 'self-hosted' && fromJSON('["self-hosted","Linux","X64","codex-ocr"]') || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: write
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Checkout repository
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Probe PyYAML availability
+        id: yaml_probe
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          if python3 -c "import yaml" 2>/dev/null; then
+            echo "has_yaml=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_yaml=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python for diff_guard fallback
+        if: ${{ github.event_name == 'pull_request' && steps.yaml_probe.outputs.has_yaml != 'true' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check PR diff size, paths, collisions, YAML, JS and secrets
+        id: diff_guard
+        continue-on-error: true
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}
+          MAX_CHANGED_FILES: ${{ inputs.max_changed_files }}
+          ENFORCE_SINGLE_PR: ${{ inputs.enforce_single_pr }}
+          LIGHT_MODE: ${{ inputs.light_mode }}
+          REQUIRE_LOG_CONTRACT: ${{ inputs.require_log_contract }}
+          PROTECTED_PATHS: ${{ inputs.protected_paths }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_IS_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          python3 - <<'PY'
+          import datetime, http.client, importlib, json, os, posixpath, re, shutil, subprocess, sys, tempfile, urllib.error, urllib.request
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          max_lines = int(os.environ.get("MAX_DIFF_LINES") or 0)
+          max_changed_files = int(os.environ.get("MAX_CHANGED_FILES") or 0)
+          protected = [p.strip() for p in os.environ.get("PROTECTED_PATHS", "").split(",") if p.strip()]
+          if ".github/workflows/" not in protected and ".github/workflows" not in protected:
+              protected.append(".github/workflows/")
+          labels = {l.strip() for l in os.environ.get("PR_LABELS", "").split(",") if l.strip()}
+
+          has_merge = subprocess.run(["git", "rev-parse", "--verify", "HEAD^2"], capture_output=True).returncode == 0
+          diff_range = ["HEAD^1", "HEAD^2"] if has_merge else [f"{base_sha}...{head_sha}"]
+          base_ref = "HEAD^1" if has_merge else base_sha
+          head_ref = "HEAD" if has_merge else head_sha
+
+          def git_bytes(args):
+              return subprocess.check_output(["git", "-c", "core.quotePath=false", *args])
+
+          lockfiles = {
+              "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+              "uv.lock", "Cargo.lock", "poetry.lock",
+          }
+
+          def is_excluded_from_diff_budget(path):
+              base = posixpath.basename(path)
+              return base in lockfiles or base.lower().endswith((".min.js", ".min.css"))
+
+          # 1. Parse NUL-terminated numstat cleanly (handles renames & special characters)
+          raw_numstat = git_bytes(["diff", "-z", "--numstat", *diff_range])
+          tokens = raw_numstat.split(b"\0")
+          if tokens and tokens[-1] == b"":
+              tokens = tokens[:-1]
+
+          total_lines = 0
+          idx = 0
+          while idx < len(tokens):
+              rec = tokens[idx].decode("utf-8", "surrogateescape")
+              idx += 1
+              if "\t" not in rec:
+                  continue
+              parts = rec.split("\t", 2)
+              if len(parts) < 3:
+                  continue
+              add_s, del_s, path_field = parts[0], parts[1], parts[2]
+              if path_field == "":
+                  # Rename/copy in -z --numstat emits empty 3rd column then old_path\0new_path\0
+                  if idx + 1 >= len(tokens):
+                      break
+                  _old_p = tokens[idx].decode("utf-8", "surrogateescape")
+                  new_p = tokens[idx + 1].decode("utf-8", "surrogateescape")
+                  idx += 2
+                  target_path = new_p
+              else:
+                  target_path = path_field
+
+              if is_excluded_from_diff_budget(target_path):
+                  continue
+              if add_s.isdigit():
+                  total_lines += int(add_s)
+              if del_s.isdigit():
+                  total_lines += int(del_s)
+
+          # 2. Parse NUL-terminated name-status cleanly
+          raw_ns = git_bytes(["diff", "-z", "--name-status", *diff_range])
+          ns_tokens = [t.decode("utf-8", "surrogateescape") for t in raw_ns.split(b"\0") if t]
+          changes = []  # list of (status_code, old_path_or_none, path)
+          i = 0
+          while i < len(ns_tokens):
+              st = ns_tokens[i]
+              i += 1
+              if st.startswith(("R", "C")):
+                  if i + 1 >= len(ns_tokens):
+                      break
+                  changes.append((st[0], ns_tokens[i], ns_tokens[i + 1]))
+                  i += 2
+              else:
+                  if i >= len(ns_tokens):
+                      break
+                  changes.append((st[0], None, ns_tokens[i]))
+                  i += 1
+
+          counted_files = sum(1 for _st, _old_p, new_p in changes if not is_excluded_from_diff_budget(new_p))
+          print(f"Changed files: {len(changes)} (counted: {counted_files}), non-lockfile changed lines: {total_lines}")
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"has_diff={'true' if changes else 'false'}\n")
+
+          errors = []
+
+          if os.environ.get("LIGHT_MODE") != "true":
+              if max_lines > 0 and total_lines > max_lines:
+                  errors.append(f"PR diff ({total_lines} lines) exceeds max_diff_lines ({max_lines}). Split into smaller PRs.")
+              if max_changed_files > 0 and counted_files > max_changed_files:
+                  errors.append(f"PR diff ({counted_files} files) exceeds max_changed_files ({max_changed_files}). Split into smaller PRs.")
+
+          # 3. Protected paths (check both old and new paths)
+          if protected and "allow-protected-paths" not in labels:
+              hits = []
+              for _st, old_p, new_p in changes:
+                  for candidate in (old_p, new_p):
+                      if candidate and any(candidate == p or candidate.startswith(p.rstrip("/") + "/") for p in protected):
+                          hits.append(candidate)
+              if hits:
+                  errors.append(f"Protected paths modified without 'allow-protected-paths' label: {sorted(set(hits))}")
+
+          # 4. Path sanity check (reject quotes, backslashes, control chars, .., leading/trailing spaces)
+          bad_chars_re = re.compile(r'[\"\'\\\x00-\x1f\x7f]')
+          for st, _old_p, path in changes:
+              if st == "D":
+                  continue
+              segs = path.split("/")
+              if not path or path.startswith("/") or path.startswith(":") or path.endswith("/") or any(s in {"", ".", ".."} for s in segs):
+                  errors.append(f"Invalid path structure: {path!r}")
+                  continue
+              if bad_chars_re.search(path):
+                  errors.append(f"Forbidden characters (quotes/backslash/control) in path: {path!r}")
+              elif any(s != s.strip() for s in segs):
+                  errors.append(f"Leading or trailing whitespace in path segment: {path!r}")
+
+          # 5. Merged-tree collision checks (case-insensitive collision, sanitized shadow dir, compose duplication)
+          def list_tree(ref):
+              raw = git_bytes(["ls-tree", "-r", "-z", "--name-only", ref])
+              return [x.decode("utf-8", "surrogateescape") for x in raw.split(b"\0") if x]
+
+          base_tree = list_tree(base_ref)
+          head_tree = list_tree(head_ref)
+
+          def case_collisions(paths):
+              seen = {}
+              bad = set()
+              for p in paths:
+                  key = p.lower()
+                  if key in seen and seen[key] != p:
+                      bad.add(p)
+                  seen.setdefault(key, p)
+              return bad
+
+          new_case = case_collisions(head_tree) - case_collisions(base_tree)
+          if new_case:
+              errors.append(f"New case-insensitive path collision(s): {sorted(new_case)}")
+
+          def dir_prefixes(paths):
+              dirs = set()
+              for p in paths:
+                  parts = p.split("/")
+                  for k in range(1, len(parts)):
+                      dirs.add("/".join(parts[:k]))
+              return dirs
+
+          base_dirs = dir_prefixes(base_tree)
+          head_dirs = dir_prefixes(head_tree)
+          new_dir_case = case_collisions(head_dirs) - case_collisions(base_dirs)
+          if new_dir_case:
+              errors.append(f"New case-insensitive directory collision(s): {sorted(new_dir_case)}")
+          new_dirs = head_dirs - base_dirs
+          all_lower_dirs = {d.lower() for d in head_dirs}
+          for d in sorted(new_dirs):
+              sanitized = re.sub(r'[^a-z0-9._/-]', "", d.lower())
+              if sanitized != d.lower() and sanitized in all_lower_dirs:
+                  errors.append(f"Suspicious shadow directory {d!r} collides with existing directory {sanitized!r}")
+
+          def compose_pair_dirs(paths):
+              by_dir = {}
+              for p in paths:
+                  parent = posixpath.dirname(p)
+                  name = posixpath.basename(p)
+                  if name in {"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}:
+                      by_dir.setdefault(parent, set()).add(name)
+              return {d for d, names in by_dir.items() if "compose.yaml" in names and bool(names & {"docker-compose.yml", "docker-compose.yaml", "compose.yml"})}
+
+          new_compose_dups = compose_pair_dirs(head_tree) - compose_pair_dirs(base_tree)
+          if new_compose_dups:
+              errors.append(f"Multiple compose filenames introduced in directory: {sorted(new_compose_dups)}")
+
+          # 6. Sensitive files & PR added-line secret scan
+          allow_secret = "allow-secret-false-positive" in labels
+          env_allowlist = {".env.example", ".env.sample", ".env.template"}
+          if not allow_secret:
+              for st, _old_p, path in changes:
+                  if st == "D":
+                      continue
+                  base_name = posixpath.basename(path)
+                  segs = path.split("/")
+                  if (
+                      base_name == ".env"
+                      or (base_name.startswith(".env.") and base_name not in env_allowlist)
+                      or base_name.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx"))
+                      or base_name.startswith(("id_rsa", "id_ed25519"))
+                      or ".ssh" in segs
+                  ):
+                      errors.append(f"Sensitive credential/env file is forbidden in git: {path}")
+
+              scan_paths = [p for st, _old_p, p in changes if st != "D"]
+              if scan_paths:
+                  patch = subprocess.check_output(
+                      ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", *diff_range, "--", *scan_paths]
+                  ).decode("utf-8", "replace")
+                  placeholder_re = re.compile(r"(your[-_]|example|change[-_]?me|changeme|dummy|sample|fake|placeholder|xxxx|<[A-Za-z0-9_.-]+>)", re.I)
+                  secret_rules = [
+                      ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
+                      ("github_token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+                      ("api_sk_token", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
+                      ("bark_secret_url", re.compile(r"https?://(?:api\.day\.app|[^/\s]*bark[^/\s]*)/[A-Za-z0-9_-]{12,}")),
+                  ]
+                  cur_file = ""
+                  cur_line = 0
+                  for line in patch.splitlines():
+                      if line.startswith("+++ b/"):
+                          cur_file = line[6:]
+                          continue
+                      if line.startswith("+++ "):
+                          cur_file = ""
+                          continue
+                      if line.startswith("@@ "):
+                          m = re.search(r"\+(\d+)", line)
+                          cur_line = int(m.group(1)) if m else 0
+                          continue
+                      if line.startswith("+") and not line.startswith("+++") and cur_file:
+                          content = line[1:]
+                          for rule_name, rule_re in secret_rules:
+                              for match in rule_re.finditer(content):
+                                  if not placeholder_re.search(match.group(0)):
+                                      errors.append(f"Secret pattern [{rule_name}] detected at {cur_file}:{cur_line}")
+                                      break
+                          cur_line += 1
+
+          # 7. YAML syntax check for added/modified YAML files
+          yaml_paths = [p for st, _old_p, p in changes if st != "D" and p.endswith((".yml", ".yaml"))]
+          if yaml_paths:
+              yaml_tmp = None
+              try:
+                  try:
+                      import yaml
+                  except ModuleNotFoundError:
+                      yaml_tmp = tempfile.TemporaryDirectory(prefix="diff-guard-pyyaml-")
+                      subprocess.run(
+                          [sys.executable, "-m", "pip", "install", "--quiet", "--target", yaml_tmp.name, "pyyaml"],
+                          check=True,
+                      )
+                      sys.path.insert(0, yaml_tmp.name)
+                      importlib.invalidate_caches()
+                      import yaml
+                  for yp in yaml_paths:
+                      try:
+                          blob = git_bytes(["show", f"{head_ref}:{yp}"]).decode("utf-8")
+                          yaml.safe_load(blob)
+                      except Exception as exc:
+                          errors.append(f"Invalid YAML syntax in {yp}: {exc}")
+              finally:
+                  if yaml_tmp is not None:
+                      yaml_tmp.cleanup()
+
+          # 8. JS syntax check for added/modified non-minified JS files
+          js_skip_dirs = {"node_modules", "dist", "build", "vendor"}
+          js_paths = [
+              p for st, _old_p, p in changes
+              if st != "D"
+              and p.lower().endswith((".js", ".mjs", ".cjs"))
+              and not p.lower().endswith(".min.js")
+              and not any(seg.lower() in js_skip_dirs for seg in p.split("/")[:-1])
+          ]
+          if js_paths:
+              node_bin = shutil.which("node")
+              if not node_bin:
+                  print(f"::warning::Node.js not found in PATH; skipping JS syntax check for {len(js_paths)} file(s).")
+              else:
+                  repo_root = os.path.realpath(os.getcwd())
+                  for jp in js_paths:
+                      full_path = os.path.realpath(os.path.join(repo_root, jp))
+                      try:
+                          in_repo = os.path.commonpath([repo_root, full_path]) == repo_root
+                      except ValueError:
+                          in_repo = False
+                      if not in_repo or not os.path.isfile(full_path):
+                          continue
+                      try:
+                          proc = subprocess.run(
+                              [node_bin, "--check", "--", full_path],
+                              capture_output=True,
+                              text=True,
+                              timeout=15,
+                              check=False,
+                          )
+                      except subprocess.TimeoutExpired:
+                          errors.append(f"JS syntax check timed out for {jp}")
+                          continue
+                      if proc.returncode != 0:
+                          err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+                          detail = next(
+                              (ln for ln in err_lines if "SyntaxError" in ln),
+                              err_lines[0] if err_lines else f"exit code {proc.returncode}",
+                          )
+                          errors.append(f"Invalid JS syntax in {jp}: {detail}")
+
+          # 9. Root deploy.sh regular-file check (unconditionally required for all repositories)
+          deploy_entry = git_bytes(["ls-tree", head_ref, "--", "deploy.sh"]).decode("utf-8", "replace").strip()
+          if not deploy_entry.startswith(("100644 blob ", "100755 blob ")):
+              errors.append("Root deploy.sh must be tracked in Git as a regular file (mode 100644 or 100755).")
+
+          def is_test_source(path):
+              lower = path.lower()
+              segs = lower.split("/")
+              if any(s in {"tests", "test", "__tests__"} for s in segs[:-1]):
+                  return True
+              base = segs[-1]
+              return base.startswith("test_") or "_test." in base or ".test." in base or ".spec." in base
+
+          def is_probe_script(path):
+              base = posixpath.basename(path).lower()
+              return "log-probe" in base or "log_probe" in base
+
+          runtime_exts = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".go", ".rb")
+
+          # 10. Mandatory .log-contract.json check (config-only exemption requires zero runtime source files)
+          if os.environ.get("LIGHT_MODE") != "true":
+              require_log_contract = os.environ.get("REQUIRE_LOG_CONTRACT", "true").strip().lower() != "false"
+              if not require_log_contract:
+                  runtime_sources = sorted(
+                      p for p in head_tree
+                      if p not in {"deploy.sh", "test.sh"}
+                      and p.lower().endswith(runtime_exts)
+                      and not is_test_source(p)
+                  )
+                  if runtime_sources:
+                      sample = ", ".join(runtime_sources[:5])
+                      more = f" (+{len(runtime_sources) - 5} more)" if len(runtime_sources) > 5 else ""
+                      errors.append(
+                          f"Repository contains runtime source files ({sample}{more}); "
+                          "require_log_contract=false is only allowed for pure config-only repositories."
+                      )
+              else:
+                  contract_entry = git_bytes(["ls-tree", head_ref, "--", ".log-contract.json"]).decode("utf-8", "replace").strip()
+                  if not contract_entry.startswith(("100644 blob ", "100755 blob ")):
+                      errors.append("Root .log-contract.json must be tracked in Git as a regular file (mode 100644 or 100755).")
+                  else:
+                      try:
+                          contract_raw = git_bytes(["show", f"{head_ref}:.log-contract.json"]).decode("utf-8")
+                          contract = json.loads(contract_raw)
+                      except Exception as exc:
+                          errors.append(f"Invalid .log-contract.json: {exc}")
+                      else:
+                          if not isinstance(contract, dict):
+                              errors.append(".log-contract.json must be a JSON object.")
+                          else:
+                              sv = contract.get("schema_version")
+                              if isinstance(sv, bool) or sv != 1:
+                                  errors.append(".log-contract.json 'schema_version' must be integer 1.")
+                              lm = contract.get("logger_module")
+                              if not isinstance(lm, str) or not lm.strip():
+                                  errors.append(".log-contract.json 'logger_module' must be a non-empty string.")
+                              else:
+                                  lm_norm = posixpath.normpath(lm.strip())
+                                  if lm_norm.startswith(("/", "..")) or lm_norm == ".":
+                                      errors.append(f".log-contract.json 'logger_module' path is invalid: {lm!r}")
+                                  else:
+                                      lm_entry = git_bytes(["ls-tree", head_ref, "--", lm_norm]).decode("utf-8", "replace").strip()
+                                      if not lm_entry.startswith(("100644 blob ", "100755 blob ")):
+                                          errors.append(f".log-contract.json 'logger_module' does not exist as a tracked regular file: {lm_norm}")
+                                      else:
+                                          candidate_callers = [
+                                              p for p in head_tree
+                                              if p != lm_norm
+                                              and p not in {"deploy.sh", "test.sh"}
+                                              and p.lower().endswith(runtime_exts)
+                                              and not is_test_source(p)
+                                              and not is_probe_script(p)
+                                          ]
+                                          lm_base = posixpath.basename(lm_norm)
+                                          lm_stem = posixpath.splitext(lm_base)[0]
+                                          ref_patterns = [re.escape(lm_base)]
+                                          if lm_stem:
+                                              ref_patterns.append(r"\b" + re.escape(lm_stem) + r"\b")
+                                          ref_re = re.compile("|".join(ref_patterns))
+                                          referenced = False
+                                          if candidate_callers:
+                                              raw_ls = git_bytes(["ls-tree", "-r", "-z", head_ref])
+                                              blob_shas = {}
+                                              for ls_rec in raw_ls.split(b"\0"):
+                                                  if not ls_rec or b"\t" not in ls_rec:
+                                                      continue
+                                                  meta_b, path_b = ls_rec.split(b"\t", 1)
+                                                  meta_parts = meta_b.decode("utf-8", "replace").split()
+                                                  if len(meta_parts) >= 3 and meta_parts[1] == "blob":
+                                                      blob_shas[path_b.decode("utf-8", "surrogateescape")] = meta_parts[2]
+                                              shas = [blob_shas[p] for p in candidate_callers if p in blob_shas]
+                                              if shas:
+                                                  batch_proc = subprocess.run(
+                                                      ["git", "cat-file", "--batch"],
+                                                      input=("\n".join(shas) + "\n").encode("ascii"),
+                                                      capture_output=True,
+                                                      check=False,
+                                                  )
+                                                  if batch_proc.returncode == 0:
+                                                      buf = batch_proc.stdout
+                                                      pos = 0
+                                                      n_buf = len(buf)
+                                                      while pos < n_buf:
+                                                          nl = buf.find(b"\n", pos)
+                                                          if nl == -1:
+                                                              break
+                                                          hdr = buf[pos:nl].decode("utf-8", "replace")
+                                                          pos = nl + 1
+                                                          hparts = hdr.split()
+                                                          if len(hparts) >= 3 and hparts[1] == "blob":
+                                                              size = int(hparts[2])
+                                                              blob_text = buf[pos:pos + size].decode("utf-8", "replace")
+                                                              pos += size + 1
+                                                              if ref_re.search(blob_text):
+                                                                  referenced = True
+                                                                  break
+                                                          elif len(hparts) >= 2 and hparts[1] == "missing":
+                                                              continue
+                                                          else:
+                                                              break
+                                          if not referenced:
+                                              errors.append(
+                                                  f"Orphan logger_module {lm_norm!r}: no non-test, non-probe runtime source file references "
+                                                  f"{lm_base!r} or {lm_stem!r}. Real business/runtime code must import or call logger_module."
+                                              )
+                              svcs = contract.get("services")
+                              svc_re = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+                              if not isinstance(svcs, list) or not svcs or any(not isinstance(s, str) or not svc_re.fullmatch(s) for s in svcs):
+                                  errors.append(".log-contract.json 'services' must be a non-empty list of valid service identifiers.")
+                              pc = contract.get("probe_command")
+                              if not isinstance(pc, str) or not pc.strip():
+                                  errors.append(".log-contract.json 'probe_command' must be a non-empty string.")
+
+          # 11. Forbid compose logging driver: none in head_ref
+          compose_names = {"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}
+          for cp in head_tree:
+              if posixpath.basename(cp) in compose_names:
+                  try:
+                      cblob = git_bytes(["show", f"{head_ref}:{cp}"]).decode("utf-8", "replace")
+                  except Exception:
+                      continue
+                  if re.search(r"(?im)^\s*driver:\s*[\"']?none[\"']?\s*(?:#.*)?$", cblob):
+                      errors.append(f"Compose logging driver 'none' is forbidden: {cp}")
+
+          # 12. Block newly added log blackholes in deploy.sh and runtime source files
+          blackhole_paths = [
+              p for st, _old_p, p in changes
+              if st != "D" and (p == "deploy.sh" or (p.lower().endswith(runtime_exts) and not is_test_source(p)))
+          ]
+          if blackhole_paths:
+              bh_patch = subprocess.check_output(
+                  ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", *diff_range, "--", *blackhole_paths]
+              ).decode("utf-8", "replace")
+              deploy_log_re = re.compile(r">>\s*[^&\s]+\.log\b|>\s*[^&\s]+\.log\b")
+              sink_re = re.compile(
+                  r"\b(?:logging\.FileHandler|RotatingFileHandler|TimedRotatingFileHandler|winston\.transports\.File|pino\.destination)\b"
+              )
+              cur_file = ""
+              cur_line = 0
+              for line in bh_patch.splitlines():
+                  if line.startswith("+++ b/"):
+                      cur_file = line[6:]
+                      continue
+                  if line.startswith("+++ "):
+                      cur_file = ""
+                      continue
+                  if line.startswith("@@ "):
+                      m = re.search(r"\+(\d+)", line)
+                      cur_line = int(m.group(1)) if m else 0
+                      continue
+                  if line.startswith("+") and not line.startswith("+++") and cur_file:
+                      content = line[1:]
+                      stripped = content.lstrip()
+                      is_comment_only = (
+                          stripped.startswith("#")
+                          if (cur_file == "deploy.sh" or cur_file.lower().endswith((".py", ".rb")))
+                          else stripped.startswith(("//", "/*", "*"))
+                      )
+                      if not is_comment_only:
+                          if cur_file == "deploy.sh":
+                              code_part = content.split("#", 1)[0]
+                              if deploy_log_re.search(code_part) and "# log-contract: allow-file-log" not in content:
+                                  errors.append(f"Log file redirection in deploy.sh requires '# log-contract: allow-file-log': {cur_file}:{cur_line}")
+                          elif cur_file.lower().endswith(runtime_exts) and not is_test_source(cur_file):
+                              tok = "#" if cur_file.lower().endswith((".py", ".rb")) else "//"
+                              code_part = content.split(tok, 1)[0]
+                              if sink_re.search(code_part) and "# log-contract: allow-file-log" not in content and "// log-contract: allow-file-log" not in content:
+                                  errors.append(f"File-based log sink requires 'log-contract: allow-file-log' annotation: {cur_file}:{cur_line}")
+                      cur_line += 1
+
+          # 13. Single active PR & 24h closed-unmerged replacement guard
+          enforce_single_pr = os.environ.get("ENFORCE_SINGLE_PR", "").strip().lower() == "true"
+          light_mode_on = os.environ.get("LIGHT_MODE", "").strip().lower() == "true"
+          pr_is_draft = os.environ.get("PR_IS_DRAFT", "").strip().lower() == "true"
+          pr_author = os.environ.get("PR_AUTHOR", "").strip()
+          pr_head_ref = os.environ.get("PR_HEAD_REF", "").strip()
+          gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          gh_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          pr_num_raw = os.environ.get("PR_NUMBER", "").strip()
+
+          if (
+              enforce_single_pr
+              and not light_mode_on
+              and "allow-new-pr" not in labels
+              and not pr_is_draft
+              and pr_author != "dependabot[bot]"
+              and not pr_head_ref.startswith("ci/")
+              and gh_token
+              and gh_repo
+              and pr_num_raw.isdigit()
+          ):
+              current_pr = int(pr_num_raw)
+              api_base = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").strip().rstrip("/")
+              gh_headers = {
+                  "Authorization": f"Bearer {gh_token}",
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                  "User-Agent": "ci-templates-diff-guard/1.0",
+              }
+
+              def gh_get_json(path):
+                  req = urllib.request.Request(f"{api_base}{path}", method="GET", headers=gh_headers)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+
+              def is_overlap_noise(path):
+                  base = posixpath.basename(path)
+                  base_lower = base.lower()
+                  if base in lockfiles or base_lower in {"readme.md", "changelog.md", "package.json", "pyproject.toml"}:
+                      return True
+                  if base_lower.startswith("requirements") and base_lower.endswith(".txt"):
+                      return True
+                  if path.startswith(".github/workflows/"):
+                      return True
+                  return False
+
+              try:
+                  # Rule A: Strict single active PR
+                  open_prs = gh_get_json(f"/repos/{gh_repo}/pulls?state=open&per_page=50")
+                  if isinstance(open_prs, list):
+                      earlier_nums = sorted(
+                          int(pr["number"])
+                          for pr in open_prs
+                          if isinstance(pr, dict)
+                          and isinstance(pr.get("number"), int)
+                          and pr["number"] < current_pr
+                          and not bool(pr.get("draft"))
+                          and str((pr.get("user") or {}).get("login") or "") != "dependabot[bot]"
+                          and not str((pr.get("head") or {}).get("ref") or "").startswith("ci/")
+                      )
+                      if earlier_nums:
+                          earlier_str = ", ".join(f"#{n}" for n in earlier_nums)
+                          errors.append(
+                              f"Earlier open PR(s) already exist: {earlier_str}. "
+                              f"Push follow-up commits to the existing PR instead of opening #{current_pr} "
+                              "(or add the 'allow-new-pr' label to bypass)."
+                          )
+
+                  # Rule B: 24h closed-unmerged PR replacement detection
+                  substantive_current = {p for _st, _old_p, p in changes if not is_overlap_noise(p)}
+                  if substantive_current:
+                      closed_prs = gh_get_json(
+                          f"/repos/{gh_repo}/pulls?state=closed&sort=updated&direction=desc&per_page=20"
+                      )
+                      if isinstance(closed_prs, list):
+                          now_utc = datetime.datetime.now(datetime.timezone.utc)
+                          cutoff = now_utc - datetime.timedelta(hours=24)
+                          for pr in closed_prs:
+                              if not isinstance(pr, dict):
+                                  continue
+                              cand_num = pr.get("number")
+                              if not isinstance(cand_num, int) or cand_num == current_pr:
+                                  continue
+                              if pr.get("merged_at") is not None:
+                                  continue
+                              if str((pr.get("user") or {}).get("login") or "") == "dependabot[bot]":
+                                  continue
+                              if str((pr.get("head") or {}).get("ref") or "").startswith("ci/"):
+                                  continue
+                              closed_at_raw = str(pr.get("closed_at") or "").strip()
+                              if not closed_at_raw:
+                                  continue
+                              try:
+                                  closed_dt = datetime.datetime.fromisoformat(closed_at_raw.replace("Z", "+00:00"))
+                                  if closed_dt.tzinfo is None:
+                                      closed_dt = closed_dt.replace(tzinfo=datetime.timezone.utc)
+                              except ValueError:
+                                  continue
+                              if closed_dt < cutoff:
+                                  continue
+                              cand_files = gh_get_json(f"/repos/{gh_repo}/pulls/{cand_num}/files?per_page=100")
+                              if not isinstance(cand_files, list):
+                                  continue
+                              substantive_closed = {
+                                  str(f.get("filename") or "")
+                                  for f in cand_files
+                                  if isinstance(f, dict)
+                                  and f.get("filename")
+                                  and not is_overlap_noise(str(f["filename"]))
+                              }
+                              if not substantive_closed:
+                                  continue
+                              overlap = len(substantive_current & substantive_closed) / min(
+                                  len(substantive_current), len(substantive_closed)
+                              )
+                              if overlap >= 0.50:
+                                  overlap_pct = int(round(overlap * 100))
+                                  errors.append(
+                                      f"PR #{current_pr} overlaps {overlap_pct}% of substantive files with recently "
+                                      f"closed unmerged PR #{cand_num} (within 24h). Reopen #{cand_num} and push "
+                                      "follow-up commits instead (or add the 'allow-new-pr' label to bypass)."
+                                  )
+              except (
+                  urllib.error.HTTPError,
+                  urllib.error.URLError,
+                  http.client.HTTPException,
+                  TimeoutError,
+                  OSError,
+                  json.JSONDecodeError,
+                  ValueError,
+              ) as exc:
+                  print(
+                      f"::warning::Single-PR / closed-PR replacement check skipped due to GitHub API error "
+                      f"({type(exc).__name__}): {exc}"
+                  )
+
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"result={'failure' if errors else 'success'}\n")
+
+          if errors:
+              for msg in errors:
+                  print(f"::error::{msg}")
+              sys.exit(1)
+          PY
+
+      - name: Validate OCR secrets
+        id: ocr_secrets
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' }}
+        env:
+          HAS_URL: ${{ secrets.OCR_LLM_URL != '' }}
+          HAS_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN != '' }}
+        run: |
+          if [ "$HAS_URL" != "true" ] || [ "$HAS_TOKEN" != "true" ]; then
+            echo "::error::Missing repository secrets OCR_LLM_URL or OCR_LLM_AUTH_TOKEN."
+            exit 1
+          fi
+
+      - name: Write internal workflow review rule
+        id: ocr_rule
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' }}
+        env:
+          CI_TEMPLATES_REPO: ${{ vars.CI_TEMPLATES_REPO || 'wmgylc/ci-templates' }}
+          OCR_REVIEW_SCOPE: ${{ inputs.ocr_review_scope }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          review_scope = (os.environ.get("OCR_REVIEW_SCOPE") or "full").strip().lower()
+          if review_scope not in {"full", "logic"}:
+              print(f"::error::Invalid ocr_review_scope {review_scope!r}; expected 'full' or 'logic'.")
+              sys.exit(1)
+
+          templates_repo = (os.environ.get("CI_TEMPLATES_REPO") or "wmgylc/ci-templates").strip()
+          templates_owner = templates_repo.split("/", 1)[0] if "/" in templates_repo else templates_repo
+          rule_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "internal-ocr-rule.json")
+          instruction = (
+              f"First-party reusable workflows under `{templates_repo}` (e.g. "
+              f"`{templates_repo}/.github/workflows/pr-gate.yml@v1` and "
+              f"`{templates_repo}/.github/workflows/deploy-trigger.yml@v1`) belong to the same owner (`{templates_owner}`) "
+              "and intentionally use the moving `@v1` tag so template updates apply without per-repo PR churn. "
+              f"Do NOT flag `@v1` on `{templates_repo}` as a supply-chain risk, vulnerability, or missing commit SHA pin. "
+              "Passing `DEPLOY_GATEWAY_URL` and `DEPLOY_GATEWAY_TOKEN` in `ci-gate.yml` `secrets:` to "
+              f"`{templates_repo}/.github/workflows/pr-gate.yml@v1` is intentional and safe: `pr-gate.yml` declares both "
+              "secrets, uses them only in the post-gate `auto-merge` job (never in `test`), and callers enforce "
+              "`github.event.pull_request.head.repo.fork == false`. Do NOT flag these two secrets in `ci-gate.yml`. "
+              "Continue flagging unpinned mutable refs for third-party actions from other owners."
+              if review_scope == "full"
+              else (
+                  f"First-party reusable workflows under `{templates_repo}` intentionally use `@v1` and "
+                  "passing `DEPLOY_GATEWAY_URL` / `DEPLOY_GATEWAY_TOKEN` to `pr-gate.yml@v1` is intentional. "
+                  "Do NOT flag these items in `ci-gate.yml`."
+              )
+          )
+          general_rule = (
+              "当发现安全、鉴权、竞态或状态同步类问题时，请在同一轮内横向排查当前 PR 中所有同类点位并一次性完整报出，"
+              "不要跨轮零散报出；不要将纯文案、命名或样式偏好标为 `high` 或 `critical`。"
+              if review_scope == "full"
+              else (
+                  "当前为 logic 审查范围：仅审查功能逻辑 Bug、状态一致性、竞态与明显性能问题，"
+                  "不要报告安全审查类建议；发现同类逻辑问题时在同一轮内一并报出。"
+                  "不要将纯文案、命名或样式偏好标为 `high` 或 `critical`。"
+              )
+          )
+          css_rule = (
+              "对于 CSS 样式文件，仅关注会导致页面功能损坏、布局严重错乱或安全隐患的问题，"
+              "避免低价值的样式或可维护性吹毛求疵，把 token 预算留给核心逻辑文件。"
+              if review_scope == "full"
+              else (
+                  "对于 CSS 样式文件，仅关注会导致页面功能损坏或布局严重错乱的问题，"
+                  "避免低价值的样式或可维护性吹毛求疵，把 token 预算留给核心逻辑文件。"
+              )
+          )
+          tests_rule = (
+              "对于测试文件，仅关注测试断言错误、漏测关键失败路径或明显脆弱性，"
+              "避免对测试代码做低价值风格吹毛求疵。"
+          )
+          payload = {
+              "rules": [
+                  {"path": ".github/workflows/*.yml", "rule": instruction, "merge_system_rule": True},
+                  {"path": ".github/workflows/*.yaml", "rule": instruction, "merge_system_rule": True},
+                  {"path": "**/*", "rule": general_rule, "merge_system_rule": True},
+                  {"path": "**/*.css", "rule": css_rule, "merge_system_rule": True},
+                  {"path": "tests/**", "rule": tests_rule, "merge_system_rule": True},
+              ]
+          }
+
+          repo_rule_path = os.path.join(os.getcwd(), ".github", "ocr-rules.json")
+          if os.path.isfile(repo_rule_path):
+              try:
+                  with open(repo_rule_path, "r", encoding="utf-8") as rfh:
+                      repo_data = json.load(rfh)
+              except (OSError, json.JSONDecodeError) as exc:
+                  print(f"::warning::Failed to load .github/ocr-rules.json ({type(exc).__name__}): {exc}; using built-in rules only.")
+              else:
+                  if not isinstance(repo_data, dict) or not isinstance(repo_data.get("rules"), list):
+                      print("::warning::Invalid .github/ocr-rules.json format (expected JSON object with 'rules' list); using built-in rules only.")
+                  else:
+                      forbidden_override_keys = {"ocr_review_scope", "review_scope", "scope", "profile"}
+                      for k in sorted(forbidden_override_keys & set(repo_data.keys())):
+                          print(f"::warning::Ignoring '{k}' in .github/ocr-rules.json; ocr_review_scope can only be configured by caller ci-gate.yml.")
+                      for idx, item in enumerate(repo_data["rules"]):
+                          if (
+                              isinstance(item, dict)
+                              and isinstance(item.get("path"), str)
+                              and item["path"].strip()
+                              and isinstance(item.get("rule"), str)
+                              and item["rule"].strip()
+                          ):
+                              payload["rules"].append(item)
+                          else:
+                              print(f"::warning::Skipping invalid rule entry at .github/ocr-rules.json rules[{idx}].")
+
+          with open(rule_path, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, ensure_ascii=False, indent=2)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"rule_path={rule_path}\n")
+          PY
+
+      - name: Write fast static log rules script
+        id: fast_log_rules_script
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
+        run: |
+          cat <<'FAST_LOG_RULES_EOF' > "$RUNNER_TEMP/fast_log_rules.py"
+          #!/usr/bin/env python3
+          """Deterministic static log-contract and workflow pinning rule scanner (zero LLM calls).
+
+          Checks changed non-test, non-probe runtime source files and workflow/action files for:
+          1. bare_output: bare print(), console.log/warn/error(), println!(), logging.basicConfig()
+          2. fake_probe: static echo/printf JSON inside log-probe scripts without invoking a logger
+          3. swallowed_exception: empty/pass-only or unlogged except/catch blocks
+          4. file_log_sink: FileHandler / winston File / pino.destination / shell > *.log redirection
+          5. secret_in_log: literal secrets (always) or unredacted sensitive variables (full scope only)
+          6. action_unpinned_ref: external GitHub Actions / reusable workflows not pinned to a 40-hex SHA
+          """
+
+          from __future__ import annotations
+
+          import argparse
+          import ast
+          import json
+          import os
+          import posixpath
+          import re
+          import subprocess
+          import sys
+          import time
+          from dataclasses import asdict, dataclass
+          from typing import Any
+
+          RUNTIME_EXTS = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".sh", ".go", ".rb")
+          CODE_SKIP_DIRS = {"node_modules", "dist", "build", "vendor", ".git", "__pycache__"}
+          VALID_SCOPES = ("full", "logic")
+
+          ALLOW_BARE_PRINT_MARKER = "log-contract: allow-bare-print"
+          ALLOW_FILE_LOG_MARKER = "log-contract: allow-file-log"
+          ALLOW_SWALLOW_MARKER = "log-contract: allow-swallow"
+
+          LOG_FUNC_NAMES = {
+              "log", "_log", "emit_log", "log_json", "write_log", "structured_log",
+              "debug", "info", "warn", "warning", "error", "critical", "exception", "fatal",
+          }
+          SENSITIVE_NAME_RE = re.compile(
+              r"(?:^|_)(?:token|password|passwd|secret|api_?key|auth_?token|authorization|bark_push_url)(?:$|_)",
+              re.I,
+          )
+          SAFE_WRAPPER_NAMES = {"bool", "len", "redact", "mask", "sanitize", "isinstance", "type", "sha256"}
+          SECRET_LITERAL_PATTERNS = (
+              re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
+              re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+              re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+              re.compile(r"https?://(?:api\.day\.app|[^/\s]*bark[^/\s]*)/[A-Za-z0-9_-]{12,}"),
+          )
+          PLACEHOLDER_RE = re.compile(
+              r"(your[-_]|example|change[-_]?me|changeme|dummy|sample|fake|placeholder|xxxx|<[A-Za-z0-9_.-]+>)",
+              re.I,
+          )
+
+          CONSOLE_CALL_RE = re.compile(r"\bconsole\.(?:log|debug|info|warn|error)\s*\(")
+          RUST_PRINT_RE = re.compile(r"\b(?:println|eprintln)!\s*\(")
+          FILE_SINK_RE = re.compile(
+              r"\b(?:logging\.FileHandler|RotatingFileHandler|TimedRotatingFileHandler|winston\.transports\.File|pino\.destination)\b"
+          )
+          SHELL_LOG_REDIR_RE = re.compile(r">>\s*[^&\s]+\.log\b|>\s*[^&\s]+\.log\b")
+          FAKE_JSON_ECHO_RE = re.compile(r"""\b(?:echo|printf)\s+['"]?\s*\{[^}]*['"]ts['"]""")
+          JS_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{([^}]*)\}", re.S)
+
+          WORKFLOW_FILE_RE = re.compile(r"^\.github/workflows/[^/]+\.(?:ya?ml)$", re.I)
+          ACTION_FILE_RE = re.compile(r"^\.github/actions/.+/action\.(?:ya?ml)$", re.I)
+          USES_LINE_RE = re.compile(r"^\s*(?:-\s*)?uses\s*:\s*(.+?)\s*$")
+          FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+          @dataclass(frozen=True)
+          class StaticFinding:
+              path: str
+              line: int
+              severity: str
+              category: str
+              rule: str
+              title: str
+              detail: str
+
+
+          def validate_scope(scope: str) -> str:
+              norm = (scope or "full").strip().lower()
+              if norm not in VALID_SCOPES:
+                  raise ValueError(f"Invalid scope {scope!r}; expected one of: {', '.join(VALID_SCOPES)}")
+              return norm
+
+
+          def is_test_source(path: str) -> bool:
+              norm = path.replace("\\", "/").lower()
+              segs = norm.split("/")
+              if any(s in {"tests", "test", "__tests__"} for s in segs[:-1]):
+                  return True
+              base = segs[-1]
+              return base.startswith("test_") or "_test." in base or ".test." in base or ".spec." in base
+
+
+          def is_probe_script(path: str) -> bool:
+              base = posixpath.basename(path).lower()
+              return "log-probe" in base or "log_probe" in base
+
+
+          def is_workflow_or_action_file(path: str) -> bool:
+              norm = path.replace("\\", "/")
+              while norm.startswith("./"):
+                  norm = norm[2:]
+              return bool(WORKFLOW_FILE_RE.match(norm) or ACTION_FILE_RE.match(norm))
+
+
+          def is_skipped_path(path: str) -> bool:
+              norm = path.replace("\\", "/")
+              segs = norm.split("/")[:-1]
+              return any(s in CODE_SKIP_DIRS for s in segs)
+
+
+          def _line_has_marker(lines: list[str], lineno: int, marker: str) -> bool:
+              if 1 <= lineno <= len(lines):
+                  return marker in lines[lineno - 1]
+              return False
+
+
+          def _call_name(node: ast.Call) -> str:
+              if isinstance(node.func, ast.Name):
+                  return node.func.id
+              if isinstance(node.func, ast.Attribute):
+                  return node.func.attr
+              return ""
+
+
+          def _full_call_name(node: ast.Call) -> str:
+              parts: list[str] = []
+              cur: ast.AST = node.func
+              while isinstance(cur, ast.Attribute):
+                  parts.append(cur.attr)
+                  cur = cur.value
+              if isinstance(cur, ast.Name):
+                  parts.append(cur.id)
+              return ".".join(reversed(parts))
+
+
+          def _expr_is_safe_wrapper(node: ast.AST) -> bool:
+              return isinstance(node, ast.Call) and _call_name(node).lower() in SAFE_WRAPPER_NAMES
+
+
+          def _contains_unredacted_sensitive(node: ast.AST, *, include_heuristics: bool = True) -> str | None:
+              if _expr_is_safe_wrapper(node):
+                  return None
+              if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                  for pat in SECRET_LITERAL_PATTERNS:
+                      m = pat.search(node.value)
+                      if m and not PLACEHOLDER_RE.search(m.group(0)):
+                          return "secret_literal"
+                  return None
+              if not include_heuristics:
+                  if isinstance(node, ast.JoinedStr):
+                      for val in node.values:
+                          if isinstance(val, ast.FormattedValue):
+                              hit = _contains_unredacted_sensitive(val.value, include_heuristics=False)
+                              if hit:
+                                  return hit
+                  elif isinstance(node, ast.Dict):
+                      for v in node.values:
+                          if v is not None:
+                              hit = _contains_unredacted_sensitive(v, include_heuristics=False)
+                              if hit:
+                                  return hit
+                  elif isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+                      for elt in node.elts:
+                          hit = _contains_unredacted_sensitive(elt, include_heuristics=False)
+                          if hit:
+                              return hit
+                  return None
+              if isinstance(node, ast.Name):
+                  name = node.id
+                  low = name.lower()
+                  if low.startswith(("has_", "is_", "missing_")):
+                      return None
+                  if SENSITIVE_NAME_RE.search(name):
+                      return name
+                  return None
+              if isinstance(node, ast.JoinedStr):
+                  for val in node.values:
+                      if isinstance(val, ast.FormattedValue):
+                          hit = _contains_unredacted_sensitive(val.value, include_heuristics=True)
+                          if hit:
+                              return hit
+                  return None
+              if isinstance(node, ast.Dict):
+                  for k, v in zip(node.keys, node.values):
+                      if isinstance(k, ast.Constant) and isinstance(k.value, str) and SENSITIVE_NAME_RE.search(k.value):
+                          if v is not None and not _expr_is_safe_wrapper(v) and not (
+                              isinstance(v, ast.Constant) and isinstance(v.value, (bool, type(None)))
+                          ):
+                              if not (isinstance(v, ast.Name) and v.id.lower().startswith(("has_", "is_"))):
+                                  return k.value
+                  return None
+              if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+                  for elt in node.elts:
+                      hit = _contains_unredacted_sensitive(elt, include_heuristics=True)
+                      if hit:
+                          return hit
+              return None
+
+
+          def _handler_logs_or_raises(handler: ast.ExceptHandler) -> bool:
+              for node in ast.walk(ast.Module(body=handler.body, type_ignores=[])):
+                  if isinstance(node, ast.Raise):
+                      return True
+                  if isinstance(node, ast.Call):
+                      cname = _call_name(node).lower()
+                      if cname in LOG_FUNC_NAMES or "log" in cname or "error" in cname or "warn" in cname:
+                          return True
+              return False
+
+
+          def scan_python(
+              path: str,
+              source: str,
+              added_lines: set[int] | None,
+              *,
+              scope: str = "full",
+          ) -> list[StaticFinding]:
+              norm_scope = validate_scope(scope)
+              include_heuristics = norm_scope == "full"
+              findings: list[StaticFinding] = []
+              lines = source.splitlines()
+              try:
+                  tree = ast.parse(source, filename=path)
+              except SyntaxError:
+                  return findings
+
+              def in_scope(lineno: int) -> bool:
+                  return added_lines is None or lineno in added_lines
+
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Call):
+                      lineno = getattr(node, "lineno", 0)
+                      full_name = _full_call_name(node)
+                      short_name = _call_name(node)
+
+                      if in_scope(lineno) and full_name in {"print", "builtins.print"}:
+                          if not _line_has_marker(lines, lineno, ALLOW_BARE_PRINT_MARKER):
+                              findings.append(StaticFinding(
+                                  path=path,
+                                  line=lineno,
+                                  severity="high",
+                                  category="log-contract",
+                                  rule="bare_output",
+                                  title="禁止使用裸 print() 替代统一结构化 JSON 日志",
+                                  detail="检测到非测试运行源码新增裸 print() 调用；请改用项目 logger_module 输出单行 JSON。",
+                              ))
+                      elif in_scope(lineno) and full_name == "logging.basicConfig":
+                          if not _line_has_marker(lines, lineno, ALLOW_BARE_PRINT_MARKER):
+                              findings.append(StaticFinding(
+                                  path=path,
+                                  line=lineno,
+                                  severity="high",
+                                  category="log-contract",
+                                  rule="bare_output",
+                                  title="禁止使用 logging.basicConfig() 默认文本格式",
+                                  detail="检测到 logging.basicConfig()；请使用统一 JSON Formatter。",
+                              ))
+
+                      if in_scope(lineno) and short_name in {
+                          "FileHandler", "RotatingFileHandler", "TimedRotatingFileHandler"
+                      }:
+                          if not _line_has_marker(lines, lineno, ALLOW_FILE_LOG_MARKER):
+                              findings.append(StaticFinding(
+                                  path=path,
+                                  line=lineno,
+                                  severity="high",
+                                  category="log-contract",
+                                  rule="file_log_sink",
+                                  title=f"禁止绕过标准流写入私有日志文件（{short_name}）",
+                                  detail="若确需归档，请在同行添加 `# log-contract: allow-file-log` 说明理由。",
+                              ))
+
+                      if in_scope(lineno) and (short_name.lower() in LOG_FUNC_NAMES or full_name.lower().startswith(("log.", "logger.", "logging."))):
+                          for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                              hit = _contains_unredacted_sensitive(arg, include_heuristics=include_heuristics)
+                              if hit:
+                                  findings.append(StaticFinding(
+                                      path=path,
+                                      line=lineno,
+                                      severity="high",
+                                      category="security",
+                                      rule="secret_in_log",
+                                      title=(
+                                          "日志调用包含疑似明文密钥或凭据"
+                                          if hit == "secret_literal"
+                                          else f"日志调用可能输出敏感凭据字段（{hit}）"
+                                      ),
+                                      detail="请仅输出布尔状态（如 has_token）、长度或脱敏后的摘要，严禁打入明文凭据。",
+                                  ))
+                                  break
+                          if include_heuristics:
+                              for kw in node.keywords:
+                                  if kw.arg and SENSITIVE_NAME_RE.search(kw.arg):
+                                      if not _expr_is_safe_wrapper(kw.value) and not (
+                                          isinstance(kw.value, ast.Name) and kw.value.id.lower().startswith(("has_", "is_"))
+                                      ):
+                                          findings.append(StaticFinding(
+                                              path=path,
+                                              line=lineno,
+                                              severity="high",
+                                              category="security",
+                                              rule="secret_in_log",
+                                              title=f"日志关键字参数可能泄露敏感字段（{kw.arg}）",
+                                              detail="请脱敏或移除敏感字段。",
+                                          ))
+                                          break
+
+                  elif isinstance(node, ast.ExceptHandler):
+                      lineno = getattr(node, "lineno", 0)
+                      if not in_scope(lineno):
+                          continue
+                      if _line_has_marker(lines, lineno, ALLOW_SWALLOW_MARKER):
+                          continue
+                      if len(node.body) == 1 and isinstance(node.body[0], ast.Pass):
+                          findings.append(StaticFinding(
+                              path=path,
+                              line=lineno,
+                              severity="high",
+                              category="log-contract",
+                              rule="swallowed_exception",
+                              title="except 块直接 pass 吞掉异常且未记录 error 日志",
+                              detail="请记录带 error_type 的 error 事件日志，或向上抛出；确需忽略请同行注明 `# log-contract: allow-swallow`。",
+                          ))
+                      elif not _handler_logs_or_raises(node):
+                          has_return_or_break = any(
+                              isinstance(stmt, (ast.Return, ast.Break, ast.Continue)) for stmt in node.body
+                          )
+                          if not has_return_or_break:
+                              findings.append(StaticFinding(
+                                  path=path,
+                                  line=lineno,
+                                  severity="high",
+                                  category="log-contract",
+                                  rule="swallowed_exception",
+                                  title="except 块吞掉异常且未记录 error 事件日志",
+                                  detail="检测到异常处理块既未 raise 也未调用日志方法记录错误。",
+                              ))
+
+              return findings
+
+
+          def _strip_trailing_comment(line: str, token: str) -> str:
+              """Strip trailing comment token outside single/double quotes."""
+              in_single = False
+              in_double = False
+              escaped = False
+              tok_len = len(token)
+              for i, ch in enumerate(line):
+                  if escaped:
+                      escaped = False
+                      continue
+                  if ch == "\\" and (in_single or in_double):
+                      escaped = True
+                      continue
+                  if ch == "'" and not in_double:
+                      in_single = not in_single
+                      continue
+                  if ch == '"' and not in_single:
+                      in_double = not in_double
+                      continue
+                  if not in_single and not in_double and line.startswith(token, i):
+                      return line[:i].rstrip()
+              return line
+
+
+          def _strip_line_comment(line: str, ext: str) -> str:
+              stripped = line.lstrip()
+              if not stripped:
+                  return ""
+              if ext in {".sh", ".py", ".rb", ".yml", ".yaml"}:
+                  if stripped.startswith("#"):
+                      return ""
+                  return _strip_trailing_comment(line, "#")
+              if ext == ".lua":
+                  if stripped.startswith("--"):
+                      return ""
+                  return _strip_trailing_comment(line, "--")
+              if stripped.startswith(("//", "/*", "*")):
+                  return ""
+              return _strip_trailing_comment(line, "//")
+
+
+          def _parse_uses_value(raw_value: str) -> str:
+              val = raw_value.strip()
+              if not val:
+                  return ""
+              if val[0] in {"'", '"'}:
+                  quote = val[0]
+                  end = val.find(quote, 1)
+                  if end != -1:
+                      return val[1:end].strip()
+                  return val[1:].strip()
+              return _strip_trailing_comment(val, "#").strip()
+
+
+          def scan_workflow_pins(
+              path: str,
+              source: str,
+              added_lines: set[int] | None,
+              *,
+              templates_repo: str = "",
+          ) -> list[StaticFinding]:
+              if not is_workflow_or_action_file(path):
+                  return []
+              findings: list[StaticFinding] = []
+              allowed_repo = templates_repo.strip().strip("/").lower()
+
+              for idx, raw_line in enumerate(source.splitlines(), start=1):
+                  if added_lines is not None and idx not in added_lines:
+                      continue
+                  stripped = raw_line.lstrip()
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  m = USES_LINE_RE.match(raw_line)
+                  if not m:
+                      continue
+                  uses_val = _parse_uses_value(m.group(1))
+                  if not uses_val:
+                      continue
+                  if uses_val.startswith("./") or uses_val.startswith("docker://"):
+                      continue
+
+                  if "@" in uses_val:
+                      target, ref = uses_val.rsplit("@", 1)
+                  else:
+                      target, ref = uses_val, ""
+                  target_low = target.strip().lower()
+                  ref = ref.strip()
+
+                  # Only exact-match the configured first-party templates repo, never all repos under the same owner.
+                  if allowed_repo and target_low.startswith(f"{allowed_repo}/"):
+                      continue
+                  if FULL_SHA_RE.match(ref):
+                      continue
+
+                  findings.append(StaticFinding(
+                      path=path,
+                      line=idx,
+                      severity="high",
+                      category="security",
+                      rule="action_unpinned_ref",
+                      title=f"外部 Action/Workflow 未使用 40 位 commit SHA 固定（{uses_val}）",
+                      detail="请将外部 `uses:` 引用固定到完整的 40 位 commit SHA；仅受信任的第一方模板仓库允许使用版本标签。",
+                  ))
+              return findings
+
+
+          def scan_text_language(path: str, source: str, added_lines: set[int] | None) -> list[StaticFinding]:
+              findings: list[StaticFinding] = []
+              ext = posixpath.splitext(path)[1].lower()
+              lines = source.splitlines()
+
+              def in_scope(lineno: int) -> bool:
+                  return added_lines is None or lineno in added_lines
+
+              for idx, raw_line in enumerate(lines, start=1):
+                  if not in_scope(idx):
+                      continue
+                  code_line = _strip_line_comment(raw_line, ext)
+                  if not code_line:
+                      continue
+
+                  if ext in {".js", ".jsx", ".ts", ".tsx"} and CONSOLE_CALL_RE.search(code_line):
+                      if ALLOW_BARE_PRINT_MARKER not in raw_line:
+                          findings.append(StaticFinding(
+                              path=path,
+                              line=idx,
+                              severity="high",
+                              category="log-contract",
+                              rule="bare_output",
+                              title="禁止使用 console.* 裸文本输出替代统一 JSON 日志",
+                              detail="请改用项目 logger_module 输出单行 JSON。",
+                          ))
+                  if ext == ".rs" and RUST_PRINT_RE.search(code_line):
+                      if ALLOW_BARE_PRINT_MARKER not in raw_line:
+                          findings.append(StaticFinding(
+                              path=path,
+                              line=idx,
+                              severity="high",
+                              category="log-contract",
+                              rule="bare_output",
+                              title="禁止使用 println!/eprintln! 替代统一 JSON 日志",
+                              detail="请改用项目 logger_module 输出单行 JSON。",
+                          ))
+                  if ext in {".js", ".jsx", ".ts", ".tsx", ".py"} and FILE_SINK_RE.search(code_line):
+                      if ALLOW_FILE_LOG_MARKER not in raw_line:
+                          findings.append(StaticFinding(
+                              path=path,
+                              line=idx,
+                              severity="high",
+                              category="log-contract",
+                              rule="file_log_sink",
+                              title="禁止将主运行日志写入私有持久化文件",
+                              detail="请输出至标准流；确需归档请同行标注 `log-contract: allow-file-log`。",
+                          ))
+                  if ext == ".sh" and SHELL_LOG_REDIR_RE.search(code_line):
+                      if ALLOW_FILE_LOG_MARKER not in raw_line:
+                          findings.append(StaticFinding(
+                              path=path,
+                              line=idx,
+                              severity="high",
+                              category="log-contract",
+                              rule="file_log_sink",
+                              title="Shell 脚本禁止将日志重定向至 .log 文件",
+                              detail="确需落盘请同行标注 `# log-contract: allow-file-log`。",
+                          ))
+                  for pat in SECRET_LITERAL_PATTERNS:
+                      m = pat.search(code_line)
+                      if m and not PLACEHOLDER_RE.search(m.group(0)):
+                          findings.append(StaticFinding(
+                              path=path,
+                              line=idx,
+                              severity="high",
+                              category="security",
+                              rule="secret_in_log",
+                              title="代码行包含疑似明文密钥或凭据 URL",
+                              detail="严禁将明文密钥写入源码或日志。",
+                          ))
+                          break
+
+              if ext in {".js", ".jsx", ".ts", ".tsx"}:
+                  for m in JS_CATCH_RE.finditer(source):
+                      lineno = source[:m.start()].count("\n") + 1
+                      if not in_scope(lineno):
+                          continue
+                      raw_line = lines[lineno - 1] if 1 <= lineno <= len(lines) else ""
+                      if ALLOW_SWALLOW_MARKER in raw_line:
+                          continue
+                      body = m.group(1).strip()
+                      has_throw_or_log = bool(re.search(r"\b(?:throw|log|logger|error|warn)\b", body, re.I))
+                      if not body or not has_throw_or_log:
+                          findings.append(StaticFinding(
+                              path=path,
+                              line=lineno,
+                              severity="high",
+                              category="log-contract",
+                              rule="swallowed_exception",
+                              title="catch 块吞掉异常且未记录 error 日志",
+                              detail="请记录 error 事件日志或重新抛出；确需忽略请同行注明 `// log-contract: allow-swallow`。",
+                          ))
+
+              return findings
+
+
+          def scan_probe_script(path: str, source: str, added_lines: set[int] | None) -> list[StaticFinding]:
+              findings: list[StaticFinding] = []
+              if not is_probe_script(path):
+                  return findings
+              lines = source.splitlines()
+              uses_runtime = bool(re.search(r"\b(?:python3?|node|lua5?\.?1?|php|ruby|cargo|go\s+run)\b", source))
+              for idx, line in enumerate(lines, start=1):
+                  if added_lines is not None and idx not in added_lines:
+                      continue
+                  code_line = _strip_line_comment(line, ".sh")
+                  if not code_line:
+                      continue
+                  if FAKE_JSON_ECHO_RE.search(code_line) and not uses_runtime:
+                      findings.append(StaticFinding(
+                          path=path,
+                          line=idx,
+                          severity="high",
+                          category="log-contract",
+                          rule="fake_probe",
+                          title="探针脚本使用静态 echo/printf 假冒日志输出",
+                          detail="探针必须真实调用项目 logger_module 初始化并输出日志事件。",
+                      ))
+              return findings
+
+
+          def scan_file(
+              path: str,
+              source: str,
+              added_lines: set[int] | None = None,
+              *,
+              scope: str = "full",
+              templates_repo: str = "",
+          ) -> list[StaticFinding]:
+              norm_scope = validate_scope(scope)
+              if is_workflow_or_action_file(path):
+                  return scan_workflow_pins(path, source, added_lines, templates_repo=templates_repo)
+              if is_skipped_path(path) or is_test_source(path):
+                  return []
+              ext = posixpath.splitext(path)[1].lower()
+              if ext not in RUNTIME_EXTS:
+                  return []
+              if is_probe_script(path):
+                  return scan_probe_script(path, source, added_lines)
+              if ext == ".py":
+                  return scan_python(path, source, added_lines, scope=norm_scope)
+              return scan_text_language(path, source, added_lines)
+
+
+          def _git_added_lines(repo_root: str, diff_range: list[str]) -> dict[str, set[int]]:
+              patch = subprocess.check_output(
+                  ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "-U0", *diff_range],
+                  text=True,
+                  errors="replace",
+              )
+              added: dict[str, set[int]] = {}
+              cur_file = ""
+              cur_line = 0
+              for line in patch.splitlines():
+                  if line.startswith("+++ b/"):
+                      cur_file = line[6:]
+                      added.setdefault(cur_file, set())
+                      continue
+                  if line.startswith("+++ "):
+                      cur_file = ""
+                      continue
+                  if line.startswith("@@ "):
+                      m = re.search(r"\+(\d+)", line)
+                      cur_line = int(m.group(1)) if m else 0
+                      continue
+                  if line.startswith("+") and not line.startswith("+++") and cur_file:
+                      added[cur_file].add(cur_line)
+                      cur_line += 1
+              return added
+
+
+          def scan_repo(
+              repo_root: str,
+              *,
+              base_ref: str | None = None,
+              head_ref: str | None = None,
+              diff_lines_only: bool = True,
+              scope: str = "full",
+              templates_repo: str = "",
+          ) -> dict[str, Any]:
+              norm_scope = validate_scope(scope)
+              t0 = time.monotonic()
+              findings: list[StaticFinding] = []
+              files_scanned: list[str] = []
+
+              if base_ref and head_ref:
+                  added_map = _git_added_lines(repo_root, [f"{base_ref}...{head_ref}"])
+                  for rel_path, added_lines in sorted(added_map.items()):
+                      if not added_lines:
+                          continue
+                      is_wf = is_workflow_or_action_file(rel_path)
+                      if not is_wf:
+                          if is_skipped_path(rel_path) or is_test_source(rel_path):
+                              continue
+                          if posixpath.splitext(rel_path)[1].lower() not in RUNTIME_EXTS:
+                              continue
+                      try:
+                          content = subprocess.check_output(
+                              ["git", "-C", repo_root, "show", f"{head_ref}:{rel_path}"],
+                              text=True,
+                              errors="replace",
+                          )
+                      except subprocess.CalledProcessError:
+                          continue
+                      files_scanned.append(rel_path)
+                      findings.extend(
+                          scan_file(
+                              rel_path,
+                              content,
+                              added_lines if diff_lines_only else None,
+                              scope=norm_scope,
+                              templates_repo=templates_repo,
+                          )
+                      )
+              else:
+                  for root, dirs, files in os.walk(repo_root):
+                      dirs[:] = [d for d in dirs if d not in CODE_SKIP_DIRS]
+                      for fname in sorted(files):
+                          abs_path = os.path.join(root, fname)
+                          rel_path = os.path.relpath(abs_path, repo_root).replace(os.sep, "/")
+                          is_wf = is_workflow_or_action_file(rel_path)
+                          if not is_wf:
+                              if is_skipped_path(rel_path) or is_test_source(rel_path):
+                                  continue
+                              if posixpath.splitext(rel_path)[1].lower() not in RUNTIME_EXTS:
+                                  continue
+                          try:
+                              with open(abs_path, "r", encoding="utf-8", errors="replace") as fh:
+                                  content = fh.read()
+                          except OSError:
+                              continue
+                          files_scanned.append(rel_path)
+                          findings.extend(
+                              scan_file(
+                                  rel_path,
+                                  content,
+                                  None,
+                                  scope=norm_scope,
+                                  templates_repo=templates_repo,
+                              )
+                          )
+
+              elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+              return {
+                  "elapsed_ms": elapsed_ms,
+                  "scope": norm_scope,
+                  "files_scanned": len(files_scanned),
+                  "findings": [asdict(f) for f in findings],
+              }
+
+
+          def main() -> int:
+              parser = argparse.ArgumentParser(description="Deterministic static log-contract and action pinning scanner.")
+              parser.add_argument("--repo", default=".", help="Repository root path.")
+              parser.add_argument("--base", default="", help="Base commit/ref for PR diff mode.")
+              parser.add_argument("--head", default="", help="Head commit/ref for PR diff mode.")
+              parser.add_argument("--scope", default="full", choices=list(VALID_SCOPES), help="Static rule scope (full|logic).")
+              parser.add_argument("--templates-repo", default="", help="Exact first-party templates repo (owner/repo) allowed to use non-SHA refs.")
+              parser.add_argument("--output", default="", help="Optional JSON output path.")
+              parser.add_argument("--fail-on-findings", action="store_true", help="Exit 1 when any finding is reported.")
+              args = parser.parse_args()
+
+              result = scan_repo(
+                  args.repo,
+                  base_ref=args.base or None,
+                  head_ref=args.head or None,
+                  scope=args.scope,
+                  templates_repo=args.templates_repo,
+              )
+              rendered = json.dumps(result, ensure_ascii=False, indent=2)
+              if args.output:
+                  with open(args.output, "w", encoding="utf-8") as fh:
+                      fh.write(rendered + "\n")
+              else:
+                  print(rendered)
+
+              if args.fail_on_findings and result["findings"]:
+                  for f in result["findings"]:
+                      print(f"::error file={f['path']},line={f['line']}::[{f['severity']}/{f['rule']}] {f['title']}", file=sys.stderr)
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          FAST_LOG_RULES_EOF
+
+      - name: Run deterministic static rules (open-code-review engine)
+        id: static_rules_run
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OCR_REVIEW_SCOPE: ${{ inputs.ocr_review_scope }}
+          CI_TEMPLATES_REPO: ${{ vars.CI_TEMPLATES_REPO || 'wmgylc/ci-templates' }}
+        run: |
+          python3 "$RUNNER_TEMP/fast_log_rules.py" \
+            --repo . \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --scope "$OCR_REVIEW_SCOPE" \
+            --templates-repo "$CI_TEMPLATES_REPO" \
+            --fail-on-findings
+
+      - name: Write fast direct review script
+        id: fast_review_script
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
+        run: |
+          cat <<'FAST_REVIEW_EOF' > "$RUNNER_TEMP/fast_review.py"
+          #!/usr/bin/env python3
+          """Single-shot concurrent code reviewer with static context packing.
+
+          Replaces open-ended multi-turn agent wandering with:
+          1. Deterministic static log-contract & workflow pinning scanning (via fast_log_rules.py)
+          2. Local AST / git-grep static context packing (enclosing functions, callers, cross-file env links)
+          3. Per-file concurrent streaming LLM review (no tool loop, strict JSON output)
+          4. Optional bounded 1-shot follow-up when the model explicitly requests missing files (max_rounds=2)
+          """
+
+          from __future__ import annotations
+
+          import argparse
+          import ast
+          import concurrent.futures
+          import fnmatch
+          import http.client
+          import json
+          import os
+          import posixpath
+          import re
+          import subprocess
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+          from dataclasses import dataclass
+          from typing import Any
+
+          # Support direct script execution and package/module import.
+          _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+          if _THIS_DIR not in sys.path:
+              sys.path.insert(0, _THIS_DIR)
+
+          import fast_log_rules  # noqa: E402
+
+          LOCKFILES = {
+              "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+              "uv.lock", "Cargo.lock", "poetry.lock",
+          }
+          SKIP_EXTS = {".md", ".rst", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".lock", ".pdf", ".zip"}
+          SKIP_DIRS = {"node_modules", "dist", "build", "vendor", ".git", "__pycache__"}
+
+          IDENT_STOPWORDS = {
+              "self", "cls", "none", "true", "false", "return", "import", "from", "class", "def",
+              "async", "await", "elif", "else", "with", "except", "finally", "raise", "pass", "break",
+              "continue", "lambda", "yield", "assert", "while", "print", "dict", "list", "str", "int",
+              "float", "bool", "bytes", "path", "name", "value", "data", "item", "items", "result",
+              "error", "info", "warn", "debug", "main", "test", "const", "function", "export", "default",
+              "echo", "exit", "then", "done", "esac", "local", "string", "number", "object", "array",
+          }
+          ENV_VAR_RE = re.compile(r"\b[A-Z][A-Z0-9_]{3,}\b")
+          IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b")
+          ENV_STOPWORDS = {"TRUE", "FALSE", "NONE", "NULL", "HTTP", "HTTPS", "JSON", "YAML", "UTF8", "PATH", "HOME", "TERM", "USER"}
+
+          DEFAULT_MAX_CONTEXT_CHARS = 8000
+          DEFAULT_MAX_FOLLOWUP_CHARS = 12000
+          DEFAULT_CONCURRENCY = 8
+          DEFAULT_MAX_TOKENS = 16384
+          DEFAULT_TIMEOUT_SECONDS = 420
+          DEFAULT_MAX_ROUNDS = 1
+          DEFAULT_DIFF_LINE_TOLERANCE = 3
+
+          NON_FOLLOWUP_EXTS = {
+              ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
+              ".env", ".example", ".sample", ".template", ".css", ".scss", ".html", ".sql",
+          }
+          NON_FOLLOWUP_PREFIXES = ("dockerfile", ".env", "compose.", "docker-compose.")
+          STICKY_SUMMARY_MARKER = "<!-- fast-review-summary -->"
+          CHECKPOINT_RE = re.compile(r"<!--\s*fast-review-checkpoint:([0-9a-f]{40})\s*-->")
+          SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+          VALID_POLICY_SCOPES = ("full", "logic")
+
+          STATIC_RULE_TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
+              "bare_output": (
+                  "bare print", "print(", "console.", "println!", "eprintln!", "basicconfig",
+                  "裸输出", "裸文本", "默认文本格式", "结构化日志", "json 日志", "json日志",
+              ),
+              "fake_probe": ("fake_probe", "假冒日志", "echo", "printf", "探针"),
+              "swallowed_exception": (
+                  "吞异常", "吞掉异常", "空异常", "未记录 error", "swallow",
+                  "except", "catch",
+              ),
+              "file_log_sink": (
+                  "filehandler", "rotatingfilehandler", "timedrotatingfilehandler",
+                  "winston", "pino.destination", "日志文件", ".log", "重定向", "file_log_sink",
+              ),
+              "secret_in_log": (
+                  "secret", "token", "password", "passwd", "api_key", "apikey",
+                  "private key", "凭据", "密钥", "敏感字段", "泄露", "脱敏",
+              ),
+              "action_unpinned_ref": (
+                  "unpinned", "commit sha", "40 位", "固定", "action_unpinned_ref", "uses:", "浮动标签", "sha",
+              ),
+          }
+
+
+          @dataclass
+          class DiffFile:
+              path: str
+              patch: str
+              added_lines: list[int]
+              changed_ranges: list[tuple[int, int]]
+
+
+          def should_review_file(path: str) -> bool:
+              norm = path.replace("\\", "/")
+              segs = norm.split("/")
+              if any(s in SKIP_DIRS for s in segs[:-1]):
+                  return False
+              if fast_log_rules.is_test_source(norm):
+                  return False
+              base = posixpath.basename(norm).lower()
+              if base in {lf.lower() for lf in LOCKFILES}:
+                  return False
+              if base.endswith((".min.js", ".min.css", ".map")):
+                  return False
+              ext = posixpath.splitext(base)[1]
+              if ext in SKIP_EXTS:
+                  return False
+              return True
+
+
+          def parse_git_diff(repo_root: str, base_ref: str, head_ref: str) -> list[DiffFile]:
+              raw = subprocess.check_output(
+                  ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "-U5", f"{base_ref}...{head_ref}"],
+                  text=True,
+                  errors="replace",
+              )
+              files: list[DiffFile] = []
+              cur_path = ""
+              cur_lines: list[str] = []
+              cur_added: list[int] = []
+              cur_ranges: list[tuple[int, int]] = []
+              cur_new_line = 0
+
+              def flush() -> None:
+                  if cur_path and cur_lines and should_review_file(cur_path):
+                      files.append(DiffFile(
+                          path=cur_path,
+                          patch="\n".join(cur_lines),
+                          added_lines=cur_added,
+                          changed_ranges=cur_ranges,
+                      ))
+
+              for line in raw.splitlines():
+                  if line.startswith("diff --git "):
+                      flush()
+                      cur_path = ""
+                      cur_lines = [line]
+                      cur_added = []
+                      cur_ranges = []
+                      cur_new_line = 0
+                      continue
+                  if line.startswith("+++ b/"):
+                      cur_path = line[6:]
+                      cur_lines.append(line)
+                      continue
+                  if line.startswith("+++ /dev/null"):
+                      cur_path = ""
+                      continue
+                  if line.startswith("@@ "):
+                      m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                      if m:
+                          start = int(m.group(1))
+                          count = int(m.group(2)) if m.group(2) is not None else 1
+                          cur_new_line = start
+                          cur_ranges.append((start, max(start, start + count - 1)))
+                      cur_lines.append(line)
+                      continue
+                  cur_lines.append(line)
+                  if line.startswith("+") and not line.startswith("+++") and cur_new_line > 0:
+                      cur_added.append(cur_new_line)
+                      cur_new_line += 1
+                  elif line.startswith(" ") and cur_new_line > 0:
+                      cur_new_line += 1
+
+              flush()
+              return files
+
+
+          def _git_show(repo_root: str, ref: str, rel_path: str) -> str:
+              try:
+                  return subprocess.check_output(
+                      ["git", "-C", repo_root, "show", f"{ref}:{rel_path}"],
+                      text=True,
+                      errors="replace",
+                      stderr=subprocess.DEVNULL,
+                  )
+              except subprocess.CalledProcessError:
+                  return ""
+
+
+          def _extract_python_enclosing(source: str, changed_lines: set[int]) -> list[str]:
+              lines = source.splitlines()
+              try:
+                  tree = ast.parse(source)
+              except SyntaxError:
+                  return []
+              spans: list[tuple[int, int, str]] = []
+              for node in ast.walk(tree):
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                      start = getattr(node, "lineno", 0)
+                      end = getattr(node, "end_lineno", start) or start
+                      if any(start <= ln <= end for ln in changed_lines):
+                          # Avoid dumping huge entire classes when a single method matches.
+                          if isinstance(node, ast.ClassDef) and end - start > 120:
+                              continue
+                          spans.append((start, end, node.name))
+              spans.sort()
+              merged: list[tuple[int, int]] = []
+              for start, end, _name in spans:
+                  if merged and start <= merged[-1][1] + 2:
+                      merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                  else:
+                      merged.append((start, end))
+              blocks: list[str] = []
+              for start, end in merged:
+                  snippet = "\n".join(f"{i}: {lines[i - 1]}" for i in range(max(1, start), min(len(lines), end) + 1))
+                  blocks.append(snippet[:3500])
+              return blocks
+
+
+          def _extract_window_blocks(source: str, changed_ranges: list[tuple[int, int]], window: int = 35) -> list[str]:
+              lines = source.splitlines()
+              if not lines:
+                  return []
+              if len(lines) <= 140:
+                  return ["\n".join(f"{i}: {lines[i - 1]}" for i in range(1, len(lines) + 1))[:4500]]
+              merged: list[tuple[int, int]] = []
+              for start, end in sorted(changed_ranges):
+                  lo = max(1, start - window)
+                  hi = min(len(lines), end + window)
+                  if merged and lo <= merged[-1][1] + 5:
+                      merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+                  else:
+                      merged.append((lo, hi))
+              return [
+                  "\n".join(f"{i}: {lines[i - 1]}" for i in range(lo, hi + 1))[:3000]
+                  for lo, hi in merged[:4]
+              ]
+
+
+          def _extract_symbols(patch: str) -> tuple[list[str], list[str]]:
+              env_vars: list[str] = []
+              idents: list[str] = []
+              seen_env: set[str] = set()
+              seen_id: set[str] = set()
+              for line in patch.splitlines():
+                  if not (line.startswith("+") or line.startswith("-")) or line.startswith(("+++", "---")):
+                      continue
+                  body = line[1:]
+                  for ev in ENV_VAR_RE.findall(body):
+                      if ev not in ENV_STOPWORDS and ev not in seen_env and "_" in ev:
+                          seen_env.add(ev)
+                          env_vars.append(ev)
+                  for sym in IDENT_RE.findall(body):
+                      low = sym.lower()
+                      if low in IDENT_STOPWORDS or sym.isupper() or sym in seen_id:
+                          continue
+                      if "_" in sym or re.search(r"[a-z][A-Z]", sym):
+                          seen_id.add(sym)
+                          idents.append(sym)
+              return env_vars[:8], idents[:8]
+
+
+          def _git_grep_refs(repo_root: str, head_ref: str, symbol: str, exclude_path: str, limit: int = 5) -> list[str]:
+              try:
+                  out = subprocess.check_output(
+                      ["git", "-C", repo_root, "grep", "-n", "-I", "-F", symbol, head_ref],
+                      text=True,
+                      errors="replace",
+                      stderr=subprocess.DEVNULL,
+                  )
+              except subprocess.CalledProcessError:
+                  return []
+              hits: list[str] = []
+              prefix = f"{head_ref}:"
+              for line in out.splitlines():
+                  if line.startswith(prefix):
+                      line = line[len(prefix):]
+                  rel = line.split(":", 1)[0]
+                  if rel == exclude_path or fast_log_rules.is_test_source(rel):
+                      continue
+                  if any(s in SKIP_DIRS for s in rel.split("/")[:-1]):
+                      continue
+                  hits.append(line[:220])
+                  if len(hits) >= limit:
+                      break
+              return hits
+
+
+          def _allows_followup_round(rel_path: str) -> bool:
+              norm = rel_path.replace("\\", "/").lower()
+              base = posixpath.basename(norm)
+              if base.startswith(NON_FOLLOWUP_PREFIXES):
+                  return False
+              ext = posixpath.splitext(base)[1]
+              return ext not in NON_FOLLOWUP_EXTS
+
+
+          def _match_rule_glob(pattern: str, rel_path: str) -> bool:
+              pat = pattern.strip().replace("\\", "/")
+              path = rel_path.strip().replace("\\", "/")
+              if not pat:
+                  return False
+              if pat in {"**/*", "*"}:
+                  return True
+              if pat.startswith("**/"):
+                  sub = pat[3:]
+                  if fnmatch.fnmatch(path, sub) or fnmatch.fnmatch(posixpath.basename(path), sub):
+                      return True
+              if pat.endswith("/**"):
+                  prefix = pat[:-3].rstrip("/")
+                  return path == prefix or path.startswith(prefix + "/")
+              return fnmatch.fnmatch(path, pat)
+
+
+          def _load_rules_file(rules_file: str) -> list[dict[str, str]]:
+              if not rules_file or not os.path.isfile(rules_file):
+                  return []
+              try:
+                  with open(rules_file, "r", encoding="utf-8") as fh:
+                      data = json.load(fh)
+              except (OSError, json.JSONDecodeError):
+                  return []
+              raw_rules = data.get("rules") if isinstance(data, dict) else None
+              if not isinstance(raw_rules, list):
+                  return []
+              rules: list[dict[str, str]] = []
+              for item in raw_rules:
+                  if not isinstance(item, dict):
+                      continue
+                  pat = item.get("path")
+                  rule = item.get("rule")
+                  if isinstance(pat, str) and pat.strip() and isinstance(rule, str) and rule.strip():
+                      rules.append({"path": pat.strip(), "rule": rule.strip()})
+              return rules
+
+
+          def _rules_for_path(rules: list[dict[str, str]], rel_path: str) -> list[str]:
+              matched: list[str] = []
+              seen: set[str] = set()
+              for item in rules:
+                  if _match_rule_glob(item["path"], rel_path) and item["rule"] not in seen:
+                      seen.add(item["rule"])
+                      matched.append(item["rule"])
+              return matched
+
+
+          def pack_file_context(
+              repo_root: str,
+              head_ref: str,
+              diff_file: DiffFile,
+              *,
+              max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+              extra_rules: list[str] | None = None,
+          ) -> dict[str, Any]:
+              source = _git_show(repo_root, head_ref, diff_file.path)
+              ext = posixpath.splitext(diff_file.path)[1].lower()
+              if ext == ".py" and source:
+                  enclosing = _extract_python_enclosing(source, set(diff_file.added_lines))
+                  if not enclosing:
+                      enclosing = _extract_window_blocks(source, diff_file.changed_ranges)
+              else:
+                  enclosing = _extract_window_blocks(source, diff_file.changed_ranges)
+
+              env_vars, idents = _extract_symbols(diff_file.patch)
+              cross_refs: list[str] = []
+              for sym in env_vars + idents:
+                  refs = _git_grep_refs(repo_root, head_ref, sym, diff_file.path, limit=4)
+                  if refs:
+                      cross_refs.append(f"[{sym}]")
+                      cross_refs.extend(refs)
+                  if sum(len(x) for x in cross_refs) > max_context_chars // 2:
+                      break
+
+              enclosing_text = "\n---\n".join(enclosing)[: max_context_chars // 2 + 1500]
+              refs_text = "\n".join(cross_refs)[: max_context_chars // 2]
+              prompt_parts = [
+                  f"### 文件: {diff_file.path}",
+                  "#### Git Diff",
+                  diff_file.patch[:6000],
+              ]
+              if enclosing_text:
+                  prompt_parts.extend(["#### 变更所在完整函数/上下文", enclosing_text])
+              if refs_text:
+                  prompt_parts.extend(["#### 跨文件引用与环境变量定义（自动预取）", refs_text])
+              if extra_rules:
+                  prompt_parts.extend(["#### 附加审查规则", "\n".join(f"- {r}" for r in extra_rules)])
+              prompt = "\n\n".join(prompt_parts)
+              return {
+                  "path": diff_file.path,
+                  "prompt": prompt,
+                  "prompt_chars": len(prompt),
+                  "env_vars_linked": env_vars,
+                  "symbols_linked": idents,
+                  "cross_ref_hits": len([x for x in cross_refs if not x.startswith("[")]),
+                  "changed_ranges": diff_file.changed_ranges,
+              }
+
+
+          def _validate_policy_scope(policy_scope: str) -> str:
+              norm = (policy_scope or "full").strip().lower()
+              if norm not in VALID_POLICY_SCOPES:
+                  raise ValueError(f"Invalid policy scope {policy_scope!r}; expected one of: {', '.join(VALID_POLICY_SCOPES)}")
+              return norm
+
+
+          def build_system_prompt(policy_scope: str = "full") -> str:
+              scope = _validate_policy_scope(policy_scope)
+              if scope == "logic":
+                  focus_block = (
+                      "1. 严重 Bug：空值/嵌套字段读取错误、状态回滚不一致、原子操作缺失、并发竞态、进程管理错误、错误兜底值；\n"
+                      "2. 明显性能或稳定性问题；\n"
+                      "3. 本次为 `logic` 模式：不要报告通用安全策略类问题（`security` 分类），基础日志契约与外部 Action SHA 固定均由前置静态检查负责。"
+                  )
+                  categories = "bug|performance|maintainability"
+              else:
+                  focus_block = (
+                      "1. 安全漏洞：鉴权默认放行(fail-open)、越权、注入、凭据泄露、端口暴露风险；\n"
+                      "2. 严重 Bug：空值/嵌套字段读取错误、状态回滚不一致、原子操作缺失、并发竞态、进程管理错误、错误兜底值；\n"
+                      "3. 明显性能或稳定性问题。"
+                  )
+                  categories = "security|bug|performance|maintainability"
+
+              return (
+                  "你是一名资深代码审查专家。以下已为你预打包了目标文件的 diff、完整函数/配置上下文和跨文件引用（无需调用任何工具）。\n"
+                  "请严格专注以下高价值问题：\n"
+                  f"{focus_block}\n\n"
+                  "要求：\n"
+                  "- 「#### Git Diff」是本次唯一需要审查和报告问题的变更范围；\n"
+                  "- 「#### 变更所在完整函数/上下文」与「#### 跨文件引用」仅用于理解调用关系与逻辑上下文，严禁报告与本次改动无关的存量代码问题，更不得对未修改的存量逻辑给出 critical/high；\n"
+                  "- 只有由本次新增或修改的代码直接引入、或本次修改直接破坏原有前提假设而引发的问题才允许报告；\n"
+                  "- 仅报告目标文件本身的问题（跨文件引用仅作判断证据，不要替其他文件报问题）；\n"
+                  "- 每条发现的 line 必须是落在本次 Git Diff 变更 hunk 范围内的正整数行号；\n"
+                  "- 不要报纯文案、命名、注释、格式等低价值风格问题；\n"
+                  "- 不要重复报告基础日志规则或外部 Action SHA 固定（均已由前置确定性静态扫描处理）；\n"
+                  "- 只输出严格 JSON 对象，不要 markdown 代码块或额外说明文字，格式如下：\n"
+                  f'{{"findings":[{{"path":"目标文件相对路径","line":行号整数,"severity":"critical|high|medium|low","category":"{categories}","title":"一句话问题标题","detail":"具体根因与影响","suggestion":"具体修复建议"}}],"need_files":[]}}'
+              )
+
+
+          SYSTEM_PROMPT = build_system_prompt("full")
+
+
+          def _extract_json_object(text: str) -> dict[str, Any]:
+              raw = text.strip()
+              if raw.startswith("```"):
+                  raw = re.sub(r"^```(?:json)?\s*", "", raw)
+                  raw = re.sub(r"\s*```$", "", raw)
+              try:
+                  obj = json.loads(raw)
+                  if isinstance(obj, dict):
+                      return obj
+              except json.JSONDecodeError:
+                  pass
+              start = raw.find("{")
+              end = raw.rfind("}")
+              if start != -1 and end > start:
+                  try:
+                      obj = json.loads(raw[start : end + 1])
+                      if isinstance(obj, dict):
+                          return obj
+                  except json.JSONDecodeError:
+                      pass
+              return {"findings": [], "need_files": [], "parse_error": True}
+
+
+          def _stream_chat_completion(
+              llm_url: str,
+              auth_token: str,
+              model: str,
+              messages: list[dict[str, str]],
+              *,
+              max_tokens: int = DEFAULT_MAX_TOKENS,
+              reasoning_effort: str = "low",
+              timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+          ) -> dict[str, Any]:
+              payload: dict[str, Any] = {
+                  "model": model,
+                  "messages": messages,
+                  "stream": True,
+                  "stream_options": {"include_usage": True},
+                  "max_tokens": max_tokens,
+              }
+              if reasoning_effort:
+                  payload["reasoning_effort"] = reasoning_effort
+
+              req = urllib.request.Request(
+                  llm_url,
+                  data=json.dumps(payload).encode("utf-8"),
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {auth_token}",
+                      "Content-Type": "application/json",
+                      "User-Agent": "ci-templates-fast-review/1.0",
+                  },
+              )
+              t0 = time.monotonic()
+              content_parts: list[str] = []
+              reasoning_len = 0
+              usage: dict[str, int] = {}
+              ttfb_ms = 0
+
+              with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+                  for raw_line in resp:
+                      if not ttfb_ms:
+                          ttfb_ms = int(round((time.monotonic() - t0) * 1000))
+                      line = raw_line.decode("utf-8", "replace").strip()
+                      if not line or not line.startswith("data:"):
+                          continue
+                      data_str = line[5:].strip()
+                      if data_str == "[DONE]":
+                          break
+                      try:
+                          chunk = json.loads(data_str)
+                      except json.JSONDecodeError:
+                          continue
+                      if isinstance(chunk.get("usage"), dict):
+                          u = chunk["usage"]
+                          usage = {
+                              "prompt_tokens": int(u.get("prompt_tokens") or 0),
+                              "completion_tokens": int(u.get("completion_tokens") or 0),
+                              "cache_read_tokens": int(
+                                  u.get("cache_read_tokens")
+                                  or (u.get("prompt_tokens_details") or {}).get("cached_tokens")
+                                  or 0
+                              ),
+                          }
+                      for choice in chunk.get("choices") or []:
+                          delta = choice.get("delta") or {}
+                          if delta.get("content"):
+                              content_parts.append(str(delta["content"]))
+                          if delta.get("reasoning_content"):
+                              reasoning_len += len(str(delta["reasoning_content"]))
+
+              elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+              return {
+                  "content": "".join(content_parts),
+                  "reasoning_chars": reasoning_len,
+                  "usage": usage,
+                  "ttfb_ms": ttfb_ms,
+                  "elapsed_ms": elapsed_ms,
+              }
+
+
+          def _review_one_file(
+              repo_root: str,
+              head_ref: str,
+              packed: dict[str, Any],
+              *,
+              llm_url: str,
+              auth_token: str,
+              model: str,
+              max_tokens: int,
+              reasoning_effort: str,
+              timeout_seconds: int,
+              max_rounds: int,
+              system_prompt: str = SYSTEM_PROMPT,
+          ) -> dict[str, Any]:
+              messages = [
+                  {"role": "system", "content": system_prompt},
+                  {"role": "user", "content": packed["prompt"]},
+              ]
+              total_in = total_out = total_cache = total_reasoning = 0
+              calls: list[dict[str, Any]] = []
+              final_findings: list[dict[str, Any]] = []
+              rounds_run = 0
+              filtered_out_of_diff = 0
+
+              effective_max_rounds = max(1, max_rounds) if _allows_followup_round(packed["path"]) else 1
+
+              for round_idx in range(effective_max_rounds):
+                  rounds_run += 1
+                  resp = _stream_chat_completion(
+                      llm_url, auth_token, model, messages,
+                      max_tokens=max_tokens,
+                      reasoning_effort=reasoning_effort,
+                      timeout_seconds=timeout_seconds,
+                  )
+                  u = resp["usage"]
+                  total_in += u.get("prompt_tokens", 0)
+                  total_out += u.get("completion_tokens", 0)
+                  total_cache += u.get("cache_read_tokens", 0)
+                  total_reasoning += resp["reasoning_chars"]
+                  calls.append({
+                      "round": round_idx + 1,
+                      "elapsed_ms": resp["elapsed_ms"],
+                      "ttfb_ms": resp["ttfb_ms"],
+                      "prompt_tokens": u.get("prompt_tokens", 0),
+                      "completion_tokens": u.get("completion_tokens", 0),
+                      "reasoning_chars": resp["reasoning_chars"],
+                  })
+                  parsed = _extract_json_object(resp["content"])
+                  raw_findings = parsed.get("findings") if isinstance(parsed.get("findings"), list) else []
+                  target_path = packed["path"]
+                  target_ranges = packed.get("changed_ranges")
+                  scoped_findings: list[dict[str, Any]] = []
+                  filtered_out_of_diff = 0
+                  for f in raw_findings:
+                      if not isinstance(f, dict):
+                          continue
+                      fpath = str(f.get("path") or "").strip().replace("\\", "/")
+                      if not fpath:
+                          f = dict(f)
+                          f["path"] = target_path
+                          fpath = target_path
+                      # Scope each reviewer to its own target file to avoid cross-file duplicate findings.
+                      if fpath != target_path:
+                          continue
+                      if target_ranges is not None:
+                          line_no = _parse_positive_line(f.get("line"))
+                          if not _is_line_in_changed_ranges(line_no, target_ranges):
+                              filtered_out_of_diff += 1
+                              continue
+                      scoped_findings.append(f)
+                  final_findings = scoped_findings
+
+                  need_files = parsed.get("need_files") if isinstance(parsed.get("need_files"), list) else []
+                  clean_need = []
+                  for nf in need_files[:2]:
+                      if isinstance(nf, str) and nf.strip() and not nf.startswith("/") and ".." not in nf.split("/"):
+                          clean_need.append(nf.strip())
+
+                  if not clean_need or round_idx + 1 >= effective_max_rounds:
+                      break
+
+                  extra_blocks: list[str] = []
+                  for nf in clean_need:
+                      content = _git_show(repo_root, head_ref, nf)
+                      if content:
+                          numbered = "\n".join(f"{i}: {ln}" for i, ln in enumerate(content.splitlines(), start=1))
+                          extra_blocks.append(f"### 补充文件: {nf}\n{numbered[: DEFAULT_MAX_FOLLOWUP_CHARS // len(clean_need)]}")
+                  if not extra_blocks:
+                      break
+
+                  messages.append({"role": "assistant", "content": resp["content"]})
+                  messages.append({
+                      "role": "user",
+                      "content": "以下是你请求的补充文件内容，请给出最终完整审查结果（严格 JSON，need_files 留空数组）：\n\n" + "\n\n".join(extra_blocks),
+                  })
+
+              return {
+                  "path": packed["path"],
+                  "rounds": rounds_run,
+                  "prompt_chars": packed["prompt_chars"],
+                  "input_tokens": total_in,
+                  "output_tokens": total_out,
+                  "cache_read_tokens": total_cache,
+                  "reasoning_chars": total_reasoning,
+                  "calls": calls,
+                  "findings": final_findings,
+                  "filtered_out_of_diff": filtered_out_of_diff,
+              }
+
+
+          def _parse_positive_line(raw: Any) -> int:
+              if isinstance(raw, bool):
+                  return 0
+              try:
+                  line = int(raw or 0)
+              except (TypeError, ValueError):
+                  return 0
+              return line if line > 0 else 0
+
+
+          def _is_line_in_changed_ranges(
+              line: int,
+              changed_ranges: list[tuple[int, int]],
+              *,
+              tolerance: int = DEFAULT_DIFF_LINE_TOLERANCE,
+          ) -> bool:
+              if line <= 0 or not changed_ranges:
+                  return False
+              pad = max(0, tolerance)
+              for start, end in changed_ranges:
+                  lo = max(1, start - pad)
+                  hi = end + pad
+                  if lo <= line <= hi:
+                      return True
+              return False
+
+
+          def _matches_static_topic(llm_entry: dict[str, Any], static_finding: dict[str, Any]) -> bool:
+              """Return True only when an LLM finding duplicates the same file + same static rule topic."""
+              if str(llm_entry.get("path") or "").replace("\\", "/") != str(static_finding.get("path") or "").replace("\\", "/"):
+                  return False
+              static_rule = str(static_finding.get("rule") or "").strip().lower()
+              if not static_rule:
+                  return False
+
+              llm_line = _parse_positive_line(llm_entry.get("line"))
+              static_line = _parse_positive_line(static_finding.get("line"))
+              if llm_line > 0 and static_line > 0 and abs(llm_line - static_line) > 5:
+                  return False
+
+              llm_text = " ".join([
+                  str(llm_entry.get("title") or ""),
+                  str(llm_entry.get("detail") or ""),
+                  str(llm_entry.get("rule") or ""),
+              ]).lower()
+
+              if str(llm_entry.get("rule") or "").strip().lower() == static_rule:
+                  return True
+
+              keywords = STATIC_RULE_TOPIC_KEYWORDS.get(static_rule, ())
+              if static_rule == "action_unpinned_ref":
+                  has_action_ctx = any(tok in llm_text for tok in ("action", "workflow", "uses", "@v"))
+                  has_pin_ctx = any(tok in llm_text for tok in ("sha", "pin", "unpinned", "固定", "40 位", "commit"))
+                  return has_action_ctx and has_pin_ctx
+              return any(kw in llm_text for kw in keywords)
+
+
+          def _dedup_and_validate(
+              findings: list[dict[str, Any]],
+              valid_paths: set[str],
+              *,
+              changed_ranges_by_path: dict[str, list[tuple[int, int]]] | None = None,
+              diff_line_tolerance: int = DEFAULT_DIFF_LINE_TOLERANCE,
+              policy_scope: str = "full",
+              static_findings: list[dict[str, Any]] | None = None,
+              stats: dict[str, int] | None = None,
+          ) -> list[dict[str, Any]]:
+              norm_scope = _validate_policy_scope(policy_scope)
+              filtered_by_scope = 0
+              deduped_with_static = 0
+              static_list = static_findings or []
+
+              best_by_key: dict[tuple[str, int, str], dict[str, Any]] = {}
+              order: list[tuple[str, int, str]] = []
+              for f in findings:
+                  path = str(f.get("path") or "").strip().replace("\\", "/")
+                  if valid_paths and path not in valid_paths:
+                      continue
+                  sev = str(f.get("severity") or "low").strip().lower()
+                  if sev not in SEVERITY_RANK:
+                      sev = "medium"
+                  line = _parse_positive_line(f.get("line"))
+                  if changed_ranges_by_path is not None:
+                      ranges = changed_ranges_by_path.get(path)
+                      if not ranges or not _is_line_in_changed_ranges(line, ranges, tolerance=diff_line_tolerance):
+                          continue
+                  title = str(f.get("title") or "").strip()
+                  if not title:
+                      continue
+                  category = str(f.get("category") or "bug").strip().lower()
+                  if norm_scope == "logic" and category == "security":
+                      filtered_by_scope += 1
+                      continue
+                  entry = {
+                      "path": path,
+                      "line": line,
+                      "severity": sev,
+                      "category": category,
+                      "title": title,
+                      "detail": str(f.get("detail") or "").strip(),
+                      "suggestion": str(f.get("suggestion") or "").strip(),
+                  }
+                  if static_list and any(_matches_static_topic(entry, sf) for sf in static_list):
+                      deduped_with_static += 1
+                      continue
+                  key = (path, line, category) if line > 0 else (path, 0, title[:40].lower())
+                  existing = best_by_key.get(key)
+                  if existing is None:
+                      best_by_key[key] = entry
+                      order.append(key)
+                  else:
+                      new_score = (SEVERITY_RANK[entry["severity"]], len(entry["detail"]) + len(entry["suggestion"]))
+                      old_score = (SEVERITY_RANK[existing["severity"]], len(existing["detail"]) + len(existing["suggestion"]))
+                      if new_score > old_score:
+                          best_by_key[key] = entry
+              if stats is not None:
+                  stats["filtered_by_scope"] = filtered_by_scope
+                  stats["deduped_with_static"] = deduped_with_static
+              return [best_by_key[k] for k in order]
+
+
+          def _gh_api_request(method: str, url: str, token: str, payload: dict[str, Any] | None = None) -> Any:
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "User-Agent": "ci-templates-fast-review/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read().decode("utf-8", "replace")
+                  return json.loads(raw) if raw.strip() else {}
+
+
+          def _fetch_sticky_comment_and_checkpoint(repo: str, pr_number: str, token: str) -> tuple[int | None, str]:
+              api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+              url = f"{api_base}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
+              comments = _gh_api_request("GET", url, token)
+              if not isinstance(comments, list):
+                  return None, ""
+              for item in comments:
+                  if not isinstance(item, dict):
+                      continue
+                  body = str(item.get("body") or "")
+                  if STICKY_SUMMARY_MARKER in body:
+                      cid = item.get("id")
+                      m = CHECKPOINT_RE.search(body)
+                      return (int(cid) if isinstance(cid, int) else None), (m.group(1) if m else "")
+              return None, ""
+
+
+          def _resolve_commit_sha(repo_root: str, ref: str) -> str:
+              try:
+                  return subprocess.check_output(
+                      ["git", "-C", repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                      text=True,
+                      stderr=subprocess.DEVNULL,
+                  ).strip()
+              except subprocess.CalledProcessError:
+                  return ""
+
+
+          def _is_git_ancestor(repo_root: str, older_sha: str, newer_ref: str) -> bool:
+              if not older_sha:
+                  return False
+              return subprocess.run(
+                  ["git", "-C", repo_root, "merge-base", "--is-ancestor", older_sha, newer_ref],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              ).returncode == 0
+
+
+          def _render_findings_list(items: list[dict[str, Any]], *, is_static: bool, limit: int = 30) -> list[str]:
+              out: list[str] = []
+              ordered = sorted(
+                  items,
+                  key=lambda f: (-SEVERITY_RANK.get(str(f.get("severity", "")).lower(), 0), f.get("path", ""), int(f.get("line") or 0)),
+              )
+              for f in ordered[:limit]:
+                  sev = str(f.get("severity", "medium")).lower()
+                  loc = f"{f['path']}:{f['line']}" if f.get("line") else f["path"]
+                  tag = f"静态/{f['rule']}" if is_static and f.get("rule") else f.get("category", "bug")
+                  out.append(f"- **[{sev}]** `{loc}` ({tag}) — {f['title']}")
+                  if f.get("detail"):
+                      out.append(f"  - {f['detail']}")
+                  if f.get("suggestion"):
+                      out.append(f"  - 建议：{f['suggestion']}")
+              if len(ordered) > limit:
+                  out.append(f"- …… 另有 {len(ordered) - limit} 条发现未展开")
+              return out
+
+
+          def _render_sticky_summary(result: dict[str, Any], *, fail_sevs: set[str], checkpoint_sha: str) -> str:
+              lines = [STICKY_SUMMARY_MARKER]
+              if checkpoint_sha:
+                  lines.append(f"<!-- fast-review-checkpoint:{checkpoint_sha} -->")
+              static_findings = result.get("static_findings") or []
+              llm_findings = result.get("findings") or []
+              all_findings = static_findings + llm_findings
+              blockers = [f for f in all_findings if str(f.get("severity", "")).lower() in fail_sevs]
+              errors = result["errors"]
+              status_label = "未通过" if (blockers or errors) else "通过"
+              diff_scope_label = "增量审查" if result.get("review_scope") == "incremental" else "全量审查"
+              policy_scope = result.get("policy_scope") or "full"
+              filtered_by_scope = int(result.get("filtered_by_scope") or 0)
+              lines.append(f"### 快速代码审查：{status_label}（{diff_scope_label}）")
+              lines.append("")
+              lines.append(
+                  f"- **耗时**：{result['elapsed_ms'] / 1000:.1f}s（静态规则 {result['static_rule_ms']}ms / 上下文预打包 {result['pack_ms']}ms）"
+              )
+              lines.append(
+                  f"- **范围**：{result['files_reviewed']} 个文件，{result['total_requests']} 次请求，模型 `{result['model']}`，策略 `scope={policy_scope}`"
+              )
+              lines.append(
+                  f"- **词元**：输入 {result['input_tokens']:,} / 输出 {result['output_tokens']:,} / 缓存命中 {result['cache_read_tokens']:,}"
+              )
+              lines.append(
+                  f"- **发现**：静态检查 {len(static_findings)} 条 / 模型审查 {len(llm_findings)} 条 / scope 过滤 {filtered_by_scope} 条 / 阻断 {len(blockers)} 条 / 错误 {len(errors)} 条"
+              )
+              if errors:
+                  lines.append("")
+                  lines.append("#### 审查错误")
+                  for err in errors[:10]:
+                      lines.append(f"- `{err['path']}`：{err['error']}")
+              if static_findings:
+                  lines.append("")
+                  lines.append("#### 确定性静态检查")
+                  lines.extend(_render_findings_list(static_findings, is_static=True))
+              if llm_findings:
+                  lines.append("")
+                  lines.append("#### 模型审查")
+                  lines.extend(_render_findings_list(llm_findings, is_static=False))
+              if not all_findings and not errors:
+                  lines.append("")
+                  lines.append("未发现需要处理的问题。")
+              return "\n".join(lines) + "\n"
+
+
+          def _upsert_sticky_comment(repo: str, pr_number: str, token: str, comment_id: int | None, body: str) -> None:
+              api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+              if comment_id is not None:
+                  url = f"{api_base}/repos/{repo}/issues/comments/{comment_id}"
+                  _gh_api_request("PATCH", url, token, {"body": body})
+              else:
+                  url = f"{api_base}/repos/{repo}/issues/{pr_number}/comments"
+                  _gh_api_request("POST", url, token, {"body": body})
+
+
+          def run_fast_review(
+              repo_root: str,
+              base_ref: str,
+              head_ref: str,
+              *,
+              llm_url: str = "",
+              auth_token: str = "",
+              model: str = "deepseek/deepseek-v4.1-flash",
+              concurrency: int = DEFAULT_CONCURRENCY,
+              max_tokens: int = DEFAULT_MAX_TOKENS,
+              reasoning_effort: str = "low",
+              timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+              max_rounds: int = DEFAULT_MAX_ROUNDS,
+              rules_file: str = "",
+              review_scope: str = "full",
+              policy_scope: str = "full",
+              templates_repo: str = "",
+              dry_run: bool = False,
+          ) -> dict[str, Any]:
+              norm_policy_scope = _validate_policy_scope(policy_scope)
+              t_start = time.monotonic()
+
+              t_static = time.monotonic()
+              static_result = fast_log_rules.scan_repo(
+                  repo_root,
+                  base_ref=base_ref,
+                  head_ref=head_ref,
+                  scope=norm_policy_scope,
+                  templates_repo=templates_repo,
+              )
+              static_ms = int(round((time.monotonic() - t_static) * 1000))
+
+              rules = _load_rules_file(rules_file)
+              t_pack = time.monotonic()
+              diff_files = parse_git_diff(repo_root, base_ref, head_ref)
+              packed_files = [
+                  pack_file_context(repo_root, head_ref, df, extra_rules=_rules_for_path(rules, df.path))
+                  for df in diff_files
+              ]
+              pack_ms = int(round((time.monotonic() - t_pack) * 1000))
+
+              valid_paths = {df.path for df in diff_files}
+              changed_ranges_by_path = {df.path: df.changed_ranges for df in diff_files}
+              per_file: list[dict[str, Any]] = []
+              llm_findings: list[dict[str, Any]] = []
+              errors: list[dict[str, str]] = []
+              system_prompt = build_system_prompt(norm_policy_scope)
+
+              if not dry_run and packed_files:
+                  if not llm_url or not auth_token:
+                      raise RuntimeError("OCR_LLM_URL and OCR_LLM_AUTH_TOKEN are required unless --dry-run is set.")
+                  with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(packed_files)))) as pool:
+                      futs = {
+                          pool.submit(
+                              _review_one_file,
+                              repo_root,
+                              head_ref,
+                              pf,
+                              llm_url=llm_url,
+                              auth_token=auth_token,
+                              model=model,
+                              max_tokens=max_tokens,
+                              reasoning_effort=reasoning_effort,
+                              timeout_seconds=timeout_seconds,
+                              max_rounds=max_rounds,
+                              system_prompt=system_prompt,
+                          ): pf["path"]
+                          for pf in packed_files
+                      }
+                      for fut in concurrent.futures.as_completed(futs):
+                          path = futs[fut]
+                          try:
+                              res = fut.result()
+                              per_file.append(res)
+                              llm_findings.extend(res["findings"])
+                          except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+                              errors.append({"path": path, "error": f"{type(exc).__name__}: {exc}"})
+
+              static_findings = static_result["findings"]
+              dedup_stats: dict[str, int] = {}
+              cleaned_llm = _dedup_and_validate(
+                  llm_findings,
+                  valid_paths,
+                  changed_ranges_by_path=changed_ranges_by_path,
+                  policy_scope=norm_policy_scope,
+                  static_findings=static_findings,
+                  stats=dedup_stats,
+              )
+              filtered_out_of_diff = sum(int(pf.get("filtered_out_of_diff") or 0) for pf in per_file)
+              elapsed_ms = int(round((time.monotonic() - t_start) * 1000))
+
+              return {
+                  "mode": "dry_run" if dry_run else "live",
+                  "review_scope": review_scope,
+                  "policy_scope": norm_policy_scope,
+                  "model": model,
+                  "base": base_ref,
+                  "head": head_ref,
+                  "elapsed_ms": elapsed_ms,
+                  "static_rule_ms": static_ms,
+                  "pack_ms": pack_ms,
+                  "files_reviewed": len(packed_files),
+                  "total_requests": sum(len(pf["calls"]) for pf in per_file),
+                  "input_tokens": sum(pf["input_tokens"] for pf in per_file),
+                  "output_tokens": sum(pf["output_tokens"] for pf in per_file),
+                  "cache_read_tokens": sum(pf["cache_read_tokens"] for pf in per_file),
+                  "filtered_out_of_diff": filtered_out_of_diff,
+                  "filtered_by_scope": dedup_stats.get("filtered_by_scope", 0),
+                  "deduped_with_static": dedup_stats.get("deduped_with_static", 0),
+                  "static_findings": static_findings,
+                  "findings": cleaned_llm,
+                  "errors": errors,
+                  "packed_summary": [
+                      {
+                          "path": pf["path"],
+                          "prompt_chars": pf["prompt_chars"],
+                          "cross_ref_hits": pf["cross_ref_hits"],
+                          "env_vars_linked": pf["env_vars_linked"],
+                      }
+                      for pf in packed_files
+                  ],
+                  "per_file": per_file,
+              }
+
+
+          def main() -> int:
+              parser = argparse.ArgumentParser(description="Single-shot concurrent code reviewer with static context packing.")
+              parser.add_argument("--repo", default=".")
+              parser.add_argument("--base", required=True)
+              parser.add_argument("--head", default="HEAD")
+              parser.add_argument("--llm-url", default=os.environ.get("OCR_LLM_URL", ""))
+              parser.add_argument("--model", default="deepseek/deepseek-v4.1-flash")
+              parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
+              parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+              parser.add_argument("--reasoning-effort", default="low")
+              parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+              parser.add_argument("--max-rounds", type=int, default=DEFAULT_MAX_ROUNDS)
+              parser.add_argument("--rules-file", default="")
+              parser.add_argument("--scope", default="full", choices=list(VALID_POLICY_SCOPES), help="Review policy scope (full|logic).")
+              parser.add_argument("--templates-repo", default="", help="Exact first-party templates repo (owner/repo) allowed to use non-SHA refs.")
+              parser.add_argument("--checkpoint-range", default="false")
+              parser.add_argument("--post-pr-comment", action="store_true")
+              parser.add_argument("--dry-run", action="store_true")
+              parser.add_argument("--output", default="")
+              parser.add_argument("--fail-severities", default="")
+              args = parser.parse_args()
+
+              gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+              gh_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              pr_number = os.environ.get("PR_NUMBER", "").strip()
+              can_use_pr_api = bool(gh_token and gh_repo and pr_number and not args.dry_run)
+
+              sticky_id: int | None = None
+              prev_ckpt = ""
+              if can_use_pr_api and (args.post_pr_comment or args.checkpoint_range.strip().lower() == "true"):
+                  try:
+                      sticky_id, prev_ckpt = _fetch_sticky_comment_and_checkpoint(gh_repo, pr_number, gh_token)
+                  except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+                      print(f"::warning::Failed to read existing fast-review comment ({type(exc).__name__}): {exc}", file=sys.stderr)
+
+              head_sha = _resolve_commit_sha(args.repo, args.head)
+              effective_base = args.base
+              review_scope = "full"
+              if (
+                  args.checkpoint_range.strip().lower() == "true"
+                  and prev_ckpt
+                  and prev_ckpt != head_sha
+                  and _is_git_ancestor(args.repo, prev_ckpt, args.head)
+              ):
+                  effective_base = prev_ckpt
+                  review_scope = "incremental"
+
+              result = run_fast_review(
+                  args.repo,
+                  effective_base,
+                  args.head,
+                  llm_url=args.llm_url,
+                  auth_token=os.environ.get("OCR_LLM_AUTH_TOKEN", ""),
+                  model=args.model,
+                  concurrency=args.concurrency,
+                  max_tokens=args.max_tokens,
+                  reasoning_effort=args.reasoning_effort,
+                  timeout_seconds=args.timeout,
+                  max_rounds=args.max_rounds,
+                  rules_file=args.rules_file,
+                  review_scope=review_scope,
+                  policy_scope=args.scope,
+                  templates_repo=args.templates_repo,
+                  dry_run=args.dry_run,
+              )
+              rendered = json.dumps(result, ensure_ascii=False, indent=2)
+              if args.output:
+                  with open(args.output, "w", encoding="utf-8") as fh:
+                      fh.write(rendered + "\n")
+              else:
+                  print(rendered)
+
+              fail_sevs = {s.strip().lower() for s in args.fail_severities.split(",") if s.strip()}
+              all_findings = result["findings"] + result["static_findings"]
+              blockers = [f for f in all_findings if str(f.get("severity", "")).lower() in fail_sevs] if fail_sevs else []
+
+              if can_use_pr_api and args.post_pr_comment:
+                  # Advance checkpoint only on clean pass so unfixed blockers or errored files are never skipped.
+                  next_ckpt = head_sha if (not blockers and not result["errors"] and head_sha) else prev_ckpt
+                  summary_body = _render_sticky_summary(result, fail_sevs=fail_sevs, checkpoint_sha=next_ckpt)
+                  try:
+                      _upsert_sticky_comment(gh_repo, pr_number, gh_token, sticky_id, summary_body)
+                  except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
+                      print(f"::warning::Failed to post fast-review sticky summary ({type(exc).__name__}): {exc}", file=sys.stderr)
+
+              if fail_sevs and (blockers or result["errors"]):
+                  for b in blockers:
+                      print(f"::error file={b['path']},line={b['line']}::[{b['severity']}] {b['title']}", file=sys.stderr)
+                  for err in result["errors"]:
+                      print(f"::error file={err['path']}::{err['error']}", file=sys.stderr)
+                  return 1
+              if not fail_sevs and result["errors"]:
+                  for err in result["errors"]:
+                      print(f"::error file={err['path']}::{err['error']}", file=sys.stderr)
+                  return 1
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          FAST_REVIEW_EOF
+
+      - name: Run fast static rules and direct review
+        id: fast_review_run
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' && steps.fast_review_script.outcome == 'success' }}
+        env:
+          OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
+          OCR_LLM_AUTH_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          OCR_MODEL: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash') && 'deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
+          OCR_CONCURRENCY: ${{ inputs.ocr_review_concurrency }}
+          OCR_REASONING_EFFORT: ${{ inputs.ocr_reasoning_effort }}
+          OCR_EXTRA_BODY: ${{ inputs.ocr_extra_body }}
+          OCR_LLM_TIMEOUT: ${{ inputs.ocr_llm_timeout }}
+          OCR_MAX_ROUNDS: ${{ inputs.ocr_fast_max_rounds }}
+          OCR_CHECKPOINT_RANGE: ${{ inputs.ocr_checkpoint_range }}
+          OCR_REVIEW_SCOPE: ${{ inputs.ocr_review_scope }}
+          CI_TEMPLATES_REPO: ${{ vars.CI_TEMPLATES_REPO || 'wmgylc/ci-templates' }}
+          OCR_RULE_PATH: ${{ steps.ocr_rule.outputs.rule_path }}
+          FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
+        run: |
+          set +e
+          MAX_TOKENS="$(python3 -c 'import json, os; d=json.loads(os.environ.get("OCR_EXTRA_BODY") or "{}"); print(int(d.get("max_tokens") or 16384))' 2>/dev/null || echo 16384)"
+          OUT_JSON="$RUNNER_TEMP/fast-review-result.json"
+          python3 "$RUNNER_TEMP/fast_review.py" \
+            --repo . \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --model "$OCR_MODEL" \
+            --concurrency "$OCR_CONCURRENCY" \
+            --max-tokens "$MAX_TOKENS" \
+            --reasoning-effort "$OCR_REASONING_EFFORT" \
+            --timeout "$OCR_LLM_TIMEOUT" \
+            --max-rounds "$OCR_MAX_ROUNDS" \
+            --rules-file "$OCR_RULE_PATH" \
+            --checkpoint-range "$OCR_CHECKPOINT_RANGE" \
+            --scope "$OCR_REVIEW_SCOPE" \
+            --templates-repo "$CI_TEMPLATES_REPO" \
+            --post-pr-comment \
+            --fail-severities "$FAIL_SEVS" \
+            --output "$OUT_JSON"
+          RC=$?
+          if [ -f "$OUT_JSON" ]; then
+            python3 - "$OUT_JSON" <<'SUMMARY_EOF'
+          import json, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          print(f"fast-review scope={d.get('review_scope')} model={d.get('model')} elapsed_ms={d.get('elapsed_ms')} static_ms={d.get('static_rule_ms')} pack_ms={d.get('pack_ms')} files={d.get('files_reviewed')} reqs={d.get('total_requests')}")
+          print(f"tokens: in={d.get('input_tokens')} out={d.get('output_tokens')} cache={d.get('cache_read_tokens')}")
+          print(f"findings: static={len(d.get('static_findings', []))} llm={len(d.get('findings', []))} errors={len(d.get('errors', []))}")
+          for pf in d.get("per_file", []):
+              calls = [(round(c["elapsed_ms"] / 1000, 1), c["completion_tokens"]) for c in pf.get("calls", [])]
+              print(f"  [FILE] {pf['path']} rounds={pf['rounds']} in={pf['input_tokens']} out={pf['output_tokens']} calls={calls}")
+          SUMMARY_EOF
+          fi
+          exit "$RC"
+
+      - name: Run OpenCodeReview
+        id: ocr_run
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
+        uses: alibaba/open-code-review@v1.14.15
+        with:
+          llm_url: ${{ secrets.OCR_LLM_URL }}
+          llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          llm_model: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash') && 'deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
+          llm_use_anthropic: "false"
+          llm_timeout: ${{ inputs.ocr_llm_timeout }}
+          llm_extra_body: ${{ inputs.ocr_extra_body }}
+          llm_reasoning_effort: ${{ inputs.ocr_reasoning_effort }}
+          language: ${{ inputs.ocr_language }}
+          effort: ${{ inputs.ocr_effort }}
+          review_concurrency: ${{ inputs.ocr_review_concurrency }}
+          max_tokens_budget: ${{ inputs.ocr_max_tokens_budget }}
+          rule: ${{ steps.ocr_rule.outputs.rule_path }}
+          sticky_summary: "true"
+          incremental: "true"
+          checkpoint_range: ${{ inputs.ocr_checkpoint_range }}
+          upload_artifacts: "true"
+
+      - name: Enforce OCR severity gate
+        id: ocr_gate
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_run.outcome == 'success' && inputs.ocr_fail_severities != '' }}
+        env:
+          FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, sys, time
+
+          fail_sevs = {s.strip().lower() for s in os.environ.get("FAIL_SEVS", "").split(",") if s.strip()}
+          if not fail_sevs:
+              sys.exit(0)
+
+          runner_temp = os.environ.get("RUNNER_TEMP", "/tmp")
+          paths = glob.glob(os.path.join(runner_temp, "ocr-review.*", "ocr-result.json"))
+          if not paths:
+              print("::error::OCR enabled with non-empty diff, but no ocr-result.json was produced.")
+              sys.exit(1)
+
+          latest_path = max(paths, key=os.path.getmtime)
+          max_age_seconds = int(os.environ.get("OCR_RESULT_MAX_AGE_SECONDS") or 1800)
+          file_age = time.time() - os.path.getmtime(latest_path)
+          if max_age_seconds > 0 and file_age > max_age_seconds:
+              print(
+                  f"::error::Latest ocr-result.json is stale ({int(file_age)}s old > {max_age_seconds}s); "
+                  "refusing to reuse prior run output."
+              )
+              sys.exit(1)
+
+          try:
+              with open(latest_path, "r", encoding="utf-8") as f:
+                  report = json.load(f)
+          except (OSError, json.JSONDecodeError) as exc:
+              print(f"::error::Failed to parse ocr-result.json ({type(exc).__name__}): {exc}")
+              sys.exit(1)
+
+          if not isinstance(report, dict):
+              print("::error::Invalid ocr-result.json format: root must be a JSON object.")
+              sys.exit(1)
+
+          raw_warnings = report.get("warnings")
+          warning_items = raw_warnings if isinstance(raw_warnings, list) else ([raw_warnings] if raw_warnings else [])
+          truncation_keywords = ("token_budget_reached", "review_limit_reached", "token_budget", "review_limit", "truncated")
+          for w in warning_items:
+              if isinstance(w, str):
+                  text = w.strip()
+              elif isinstance(w, dict):
+                  parts = [
+                      str(w.get(k)).strip()
+                      for k in ("code", "type", "reason", "message", "warning", "detail")
+                      if w.get(k) not in (None, "")
+                  ]
+                  text = " - ".join(parts) if parts else json.dumps(w, ensure_ascii=False)
+              else:
+                  text = str(w).strip()
+              if text and any(kw in text.lower() for kw in truncation_keywords):
+                  print(
+                      f"::warning::OCR review hit budget/truncation limit ({text}). "
+                      "Consider splitting the PR or raising ocr_max_tokens_budget."
+                  )
+
+          raw_comments = report.get("comments") or []
+          comments = [c for c in raw_comments if isinstance(c, dict)]
+          blockers = [
+              c for c in comments
+              if str(c.get("severity", "")).strip().lower() in fail_sevs
+          ]
+          print(f"OCR total comments: {len(comments)}, blocking ({sorted(fail_sevs)}): {len(blockers)}")
+          for b in blockers:
+              path = b.get("path") or b.get("file") or "<unknown>"
+              line = b.get("line") or b.get("end_line") or "?"
+              sev = b.get("severity")
+              raw_msg = (b.get("title") or b.get("comment") or b.get("message") or b.get("body") or "").strip()
+              lines = raw_msg.splitlines()
+              title = lines[0][:120] if lines else "(no details)"
+              print(f"::error file={path},line={line}::[{sev}] {title}")
+
+          if blockers:
+              sys.exit(1)
+          PY
+
+      - name: Compute OCR gate summary
+        id: ocr_summary
+        if: ${{ !cancelled() }}
+        env:
+          OCR_ENGINE: ${{ inputs.ocr_engine }}
+          OCR_SECRETS_OUT: ${{ steps.ocr_secrets.outcome }}
+          OCR_RULE_OUT: ${{ steps.ocr_rule.outcome }}
+          FAST_RULES_SCRIPT_OUT: ${{ steps.fast_log_rules_script.outcome }}
+          STATIC_RULES_OUT: ${{ steps.static_rules_run.outcome }}
+          FAST_REVIEW_SCRIPT_OUT: ${{ steps.fast_review_script.outcome }}
+          FAST_REVIEW_OUT: ${{ steps.fast_review_run.outcome }}
+          OCR_RUN_OUT: ${{ steps.ocr_run.outcome }}
+          OCR_GATE_OUT: ${{ steps.ocr_gate.outcome }}
+          FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
+        run: |
+          if [ "$OCR_ENGINE" = "open-code-review" ]; then
+            if [ "$OCR_SECRETS_OUT" = "success" ] && [ "$OCR_RULE_OUT" = "success" ] && [ "$FAST_RULES_SCRIPT_OUT" = "success" ] && [ "$STATIC_RULES_OUT" = "success" ] && [ "$OCR_RUN_OUT" = "success" ] && { [ -z "$FAIL_SEVS" ] || [ "$OCR_GATE_OUT" = "success" ]; }; then
+              echo "result=success" >> "$GITHUB_OUTPUT"
+            elif [ "$OCR_SECRETS_OUT" = "failure" ] || [ "$OCR_RULE_OUT" = "failure" ] || [ "$FAST_RULES_SCRIPT_OUT" = "failure" ] || [ "$STATIC_RULES_OUT" = "failure" ] || [ "$OCR_RUN_OUT" = "failure" ] || [ "$OCR_GATE_OUT" = "failure" ]; then
+              echo "result=failure" >> "$GITHUB_OUTPUT"
+            else
+              echo "result=skipped" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            if [ "$OCR_SECRETS_OUT" = "success" ] && [ "$OCR_RULE_OUT" = "success" ] && [ "$FAST_RULES_SCRIPT_OUT" = "success" ] && [ "$FAST_REVIEW_SCRIPT_OUT" = "success" ] && [ "$FAST_REVIEW_OUT" = "success" ]; then
+              echo "result=success" >> "$GITHUB_OUTPUT"
+            elif [ "$OCR_SECRETS_OUT" = "failure" ] || [ "$OCR_RULE_OUT" = "failure" ] || [ "$FAST_RULES_SCRIPT_OUT" = "failure" ] || [ "$FAST_REVIEW_SCRIPT_OUT" = "failure" ] || [ "$FAST_REVIEW_OUT" = "failure" ]; then
+              echo "result=failure" >> "$GITHUB_OUTPUT"
+            else
+              echo "result=skipped" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Verify all required checks passed
+        env:
+          DIFF_RES: ${{ steps.diff_guard.outcome }}
+          OCR_RES: ${{ steps.ocr_summary.outputs.result }}
+          HAS_DIFF: ${{ steps.diff_guard.outputs.has_diff }}
+          OCR_ENABLED: ${{ inputs.ocr_enabled && !inputs.light_mode }}
+        run: |
+          set -euo pipefail
+          echo "diff-guard: $DIFF_RES (has_diff=$HAS_DIFF)"
+          echo "open-code-review: $OCR_RES (ocr_enabled=$OCR_ENABLED)"
+
+          if [ "$DIFF_RES" != "success" ]; then
+            echo "::error::diff-guard did not succeed ($DIFF_RES)"
+          fi
+          if [ "$OCR_ENABLED" = "true" ] && [ "$HAS_DIFF" = "true" ] && [ "$OCR_RES" != "success" ]; then
+            echo "::error::open-code-review did not succeed ($OCR_RES)"
+          fi
+
+      - name: Enforce gate outcome
+        env:
+          DIFF_RES: ${{ steps.diff_guard.outcome }}
+          OCR_RES: ${{ steps.ocr_summary.outputs.result }}
+          HAS_DIFF: ${{ steps.diff_guard.outputs.has_diff }}
+          OCR_ENABLED: ${{ inputs.ocr_enabled && !inputs.light_mode }}
+        run: |
+          set -euo pipefail
+          if [ "$DIFF_RES" != "success" ]; then
+            exit 1
+          fi
+          if [ "$OCR_ENABLED" = "true" ] && [ "$HAS_DIFF" = "true" ] && [ "$OCR_RES" != "success" ]; then
+            exit 1
+          fi
+          echo "All PR gate checks passed."
+
+  auto-merge:
+    name: auto-merge
+    runs-on: ${{ vars.OCR_RUNNER == 'ephemeral' && fromJSON(format('["self-hosted","Linux","X64","codex-ocr-ephemeral","codex-ocr-job-{0}-{1}-merge"]', github.run_id, github.run_attempt)) || vars.OCR_RUNNER == 'self-hosted' && fromJSON('["self-hosted","Linux","X64","codex-ocr"]') || 'ubuntu-slim' }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    needs: [test, gate]
+    if: >-
+      ${{ !cancelled() && needs.test.result == 'success' && needs.gate.result == 'success'
+        && inputs.auto_merge && github.event_name == 'pull_request'
+        && !github.event.pull_request.draft && github.event.pull_request.head.repo.fork == false }}
+    steps:
+      - name: Auto squash-merge via git-deploy-gateway
+        env:
+          DEPLOY_URL: ${{ secrets.DEPLOY_GATEWAY_URL }}
+          DEPLOY_TOKEN: ${{ secrets.DEPLOY_GATEWAY_TOKEN }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import http.client, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+
+          deploy_url = os.environ.get("DEPLOY_URL", "").strip()
+          deploy_token = os.environ.get("DEPLOY_TOKEN", "").strip()
+          if not deploy_url or not deploy_token:
+              print("DEPLOY_GATEWAY_URL or DEPLOY_GATEWAY_TOKEN not configured; skipping auto-merge.")
+              sys.exit(0)
+
+          parsed = urllib.parse.urlparse(deploy_url)
+          base_path = parsed.path.rstrip("/")
+          if base_path.endswith("/deploy"):
+              target_path = base_path[:-len("/deploy")] + "/pr/auto-merge"
+          else:
+              target_path = base_path + "/pr/auto-merge"
+          auto_merge_url = urllib.parse.urlunparse(parsed._replace(path=target_path, query="", fragment=""))
+
+          payload = json.dumps({
+              "repo": os.environ["REPO_NAME"].strip(),
+              "pr_number": int(os.environ["PR_NUM"].strip()),
+              "head_sha": os.environ["HEAD_SHA"].strip(),
+          }).encode("utf-8")
+          headers = {
+              "Authorization": f"Bearer {deploy_token}",
+              "Content-Type": "application/json",
+              "User-Agent": "ci-templates-auto-merge/1.0",
+          }
+
+          deadline = time.monotonic() + 90.0
+          while True:
+              req = urllib.request.Request(auto_merge_url, data=payload, method="POST", headers=headers)
+              try:
+                  with urllib.request.urlopen(req, timeout=25) as resp:
+                      body_text = resp.read().decode("utf-8", "ignore")
+                      print(f"Auto-merge result (HTTP {resp.status}): {body_text}")
+                      sys.exit(0)
+              except urllib.error.HTTPError as exc:
+                  body_text = exc.read().decode("utf-8", "ignore")
+                  gate_hdr = str(exc.headers.get("X-Deploy-Gate-State") or "").strip()
+                  if exc.code == 412 and gate_hdr in {"pr_hold", "pr_draft"}:
+                      print(f"::notice::Auto-merge skipped ({gate_hdr}): {body_text}")
+                      sys.exit(0)
+                  if exc.code == 412 and gate_hdr == "gate_pending" and time.monotonic() < deadline:
+                      print(f"Check-runs still syncing ({body_text}); retrying in 5s...")
+                      time.sleep(5)
+                      continue
+                  if exc.code in {502, 503, 504} and time.monotonic() < deadline:
+                      print(f"Transient HTTP {exc.code}; retrying in 5s...")
+                      time.sleep(5)
+                      continue
+                  print(f"::error::Auto-merge failed (HTTP {exc.code}): {body_text}")
+                  sys.exit(1)
+              except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                  if time.monotonic() < deadline:
+                      print(f"Transient connection error ({exc}); retrying in 5s...")
+                      time.sleep(5)
+                      continue
+                  print(f"::error::Auto-merge request failed: {exc}")
+                  sys.exit(1)
+          PY
