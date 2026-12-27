@@ -367,7 +367,210 @@ jobs:
         if: ${{ inputs.require_log_contract && !inputs.light_mode && github.event_name == 'pull_request' }}
         run: |
           python3 - <<'PY'
-          import datetime, json, os, re, secrets, subprocess, sys
+          import datetime, json, os, posixpath, re, secrets, shutil, stat, subprocess, sys
+
+          # --- log probe contract helpers (keep in sync between test probe validator and diff-guard) ---
+          PROBE_RUNTIME_BY_EXT = {
+              ".py": "python3",
+              ".js": "node",
+              ".mjs": "node",
+              ".cjs": "node",
+              ".lua": "lua",
+              ".sh": "bash",
+          }
+          PROBE_LEGACY_RUNTIME_EXTS = {
+              "python3": {".py"},
+              "node": {".js", ".mjs", ".cjs"},
+              "bash": {".sh"},
+              "lua": {".lua"},
+              "lua5.1": {".lua"},
+          }
+          PROBE_FORBIDDEN_ARG_FLAGS = {
+              "-c", "-e", "-p", "-m", "-r", "--eval", "--print", "--require",
+              "--import", "--loader", "--experimental-loader", "--input-type",
+              "--check", "--command", "-i", "--interactive",
+          }
+          PROBE_ARG_MAX_COUNT = 32
+          PROBE_ARG_MAX_LEN = 256
+          PROBE_SCRIPT_MAX_LEN = 512
+          PROBE_CONTROL_CHARS = set(chr(c) for c in list(range(0, 32)) + [127])
+          PROBE_PATH_FORBIDDEN_CHARS = PROBE_CONTROL_CHARS | set("\\;&|$`<>(){}[]*?!'\"~:")
+          PROBE_ARG_FORBIDDEN_CHARS = PROBE_CONTROL_CHARS | set("\\;&|$`<>()'\"")
+
+
+          def _probe_validate_script_path(raw):
+              if not isinstance(raw, str) or not raw:
+                  return None, ".log-contract.json probe script path must be a non-empty string."
+              if len(raw) > PROBE_SCRIPT_MAX_LEN:
+                  return None, ".log-contract.json probe script path is too long."
+              if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+                  return None, f".log-contract.json probe script path must be relative (got {raw!r})."
+              if "\\" in raw:
+                  return None, f".log-contract.json probe script path must not contain backslashes (got {raw!r})."
+              if any(ch in PROBE_PATH_FORBIDDEN_CHARS for ch in raw):
+                  return None, f".log-contract.json probe script path contains forbidden characters (got {raw!r})."
+              if raw.startswith("-"):
+                  return None, f".log-contract.json probe script path must not start with '-': {raw!r}"
+              segs = raw.split("/")
+              if any(seg in ("", ".", "..") for seg in segs) or posixpath.normpath(raw) != raw:
+                  return None, f".log-contract.json probe script path must be normalized, without '.'/'..' or empty segments: {raw!r}"
+              if any(seg == ".git" for seg in segs):
+                  return None, f".log-contract.json probe script path must not point into .git: {raw!r}"
+              ext = posixpath.splitext(raw)[1].lower()
+              if ext not in PROBE_RUNTIME_BY_EXT:
+                  return None, (
+                      f".log-contract.json probe script extension {ext!r} is not supported "
+                      f"(allowed: {', '.join(sorted(PROBE_RUNTIME_BY_EXT))})."
+                  )
+              return raw, None
+
+
+          def _probe_forbidden_arg_flag(arg):
+              flag = arg.split("=", 1)[0].lower()
+              if flag in PROBE_FORBIDDEN_ARG_FLAGS:
+                  return True
+              if re.fullmatch(r"-[A-Za-z]{1,4}", flag) and (set(flag[1:]) & set("cepmr")):
+                  return True
+              return False
+
+
+          def _probe_validate_args(raw_args):
+              if not isinstance(raw_args, list):
+                  return None, ".log-contract.json 'probe_args' must be a list of strings."
+              if len(raw_args) > PROBE_ARG_MAX_COUNT:
+                  return None, f".log-contract.json 'probe_args' accepts at most {PROBE_ARG_MAX_COUNT} items."
+              args = []
+              for item in raw_args:
+                  if not isinstance(item, str) or not item:
+                      return None, ".log-contract.json 'probe_args' items must be non-empty strings."
+                  if len(item) > PROBE_ARG_MAX_LEN:
+                      return None, f".log-contract.json probe argument is too long: {item[:40]!r}"
+                  if any(ch in PROBE_ARG_FORBIDDEN_CHARS for ch in item):
+                      return None, f".log-contract.json probe argument contains forbidden characters or shell metacharacters: {item!r}"
+                  if _probe_forbidden_arg_flag(item):
+                      return None, f".log-contract.json probe argument {item!r} is a forbidden interpreter code-execution option."
+                  args.append(item)
+              return args, None
+
+
+          def _parse_legacy_probe_command(raw):
+              if not isinstance(raw, str) or not raw.strip():
+                  return None, ".log-contract.json 'probe_command' must be a non-empty string."
+              if len(raw) > 512:
+                  return None, ".log-contract.json 'probe_command' is too long."
+              if raw != raw.strip():
+                  return None, ".log-contract.json 'probe_command' must not have leading or trailing whitespace."
+              if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                  return None, ".log-contract.json 'probe_command' must be a single line without control characters."
+              tokens = raw.split()
+              head = tokens[0]
+              rest = tokens[1:]
+              runtime = None
+              if head.startswith("./"):
+                  raw_script = head[2:]
+              elif head in PROBE_LEGACY_RUNTIME_EXTS:
+                  if not tokens[1:]:
+                      return None, f".log-contract.json 'probe_command' runtime {head!r} is missing a probe script path."
+                  raw_script = tokens[1]
+                  rest = tokens[2:]
+                  runtime = head
+                  if raw_script.startswith("./"):
+                      raw_script = raw_script[2:]
+              elif head.startswith("/") or "\\" in head or re.match(r"^[A-Za-z]:", head):
+                  return None, f".log-contract.json 'probe_command' must not use an absolute or backslash executable path: {head!r}"
+              else:
+                  return None, (
+                      f".log-contract.json 'probe_command' executable {head!r} is not allowed; "
+                      "use python3/node/bash/lua with an in-repo script, a './' script path, "
+                      "or prefer structured 'probe_script'/'probe_args'."
+                  )
+              script, err = _probe_validate_script_path(raw_script)
+              if err:
+                  return None, err
+              ext = posixpath.splitext(script)[1].lower()
+              if runtime is not None and ext not in PROBE_LEGACY_RUNTIME_EXTS[runtime]:
+                  return None, f".log-contract.json 'probe_command' runtime {runtime!r} does not support {ext!r} probe scripts."
+              args, err = _probe_validate_args(rest)
+              if err:
+                  return None, err
+              return {"script": script, "args": args, "runtime": PROBE_RUNTIME_BY_EXT[ext]}, None
+
+
+          def resolve_log_probe_contract(contract):
+              """Resolve .log-contract.json probe fields into a safe argv spec (script, args, runtime)."""
+              if not isinstance(contract, dict):
+                  return None, [".log-contract.json must be a JSON object."]
+              errors = []
+              unknown = sorted(
+                  k for k in contract
+                  if isinstance(k, str) and k.startswith("probe_")
+                  and k not in {"probe_script", "probe_args", "probe_command"}
+              )
+              if unknown:
+                  errors.append(f".log-contract.json contains unsupported probe field(s): {', '.join(unknown)}")
+              has_script = "probe_script" in contract
+              has_command = "probe_command" in contract
+              if "probe_args" in contract and not has_script:
+                  errors.append(".log-contract.json 'probe_args' requires structured 'probe_script'.")
+              structured = None
+              legacy = None
+              if has_script:
+                  raw_script = contract.get("probe_script")
+                  script, err = _probe_validate_script_path(raw_script)
+                  if err:
+                      errors.append(err)
+                  else:
+                      if "probe_args" in contract:
+                          args, err = _probe_validate_args(contract.get("probe_args"))
+                      else:
+                          args, err = [], None
+                      if err:
+                          errors.append(err)
+                      else:
+                          structured = {
+                              "script": script,
+                              "args": args,
+                              "runtime": PROBE_RUNTIME_BY_EXT[posixpath.splitext(script)[1].lower()],
+                          }
+              if has_command:
+                  legacy, err = _parse_legacy_probe_command(contract.get("probe_command"))
+                  if err:
+                      errors.append(err)
+              if not has_script and not has_command:
+                  errors.append(
+                      ".log-contract.json must define structured 'probe_script' (preferred) or a safe legacy 'probe_command'."
+                  )
+              if structured is not None and legacy is not None:
+                  if structured["script"] != legacy["script"] or structured["args"] != legacy["args"]:
+                      errors.append(
+                          ".log-contract.json 'probe_script'/'probe_args' must match the legacy 'probe_command' when both are present."
+                      )
+              if errors:
+                  return None, errors
+              return structured or legacy, []
+
+
+          def tracked_probe_file_mode(repo_root, ref, path):
+              try:
+                  raw = subprocess.check_output(
+                      ["git", "-c", "core.quotePath=false", "ls-tree", "-z", ref, "--", path],
+                      cwd=repo_root,
+                      stderr=subprocess.DEVNULL,
+                  )
+              except Exception:
+                  return None
+              for entry in raw.split(b"\0"):
+                  if not entry or b"\t" not in entry:
+                      continue
+                  meta_b, path_b = entry.split(b"\t", 1)
+                  if path_b.decode("utf-8", "surrogateescape") != path:
+                      continue
+                  parts = meta_b.decode("utf-8", "replace").split()
+                  if len(parts) >= 3 and parts[1] == "blob":
+                      return parts[0]
+              return None
+          # --- end log probe contract helpers ---
+
 
           contract_path = os.path.join(os.getcwd(), ".log-contract.json")
           if not os.path.isfile(contract_path):
@@ -381,10 +584,56 @@ jobs:
               print(f"::error::Invalid .log-contract.json ({type(exc).__name__}): {exc}")
               sys.exit(1)
 
-          probe_cmd = contract.get("probe_command") if isinstance(contract, dict) else None
-          if not isinstance(probe_cmd, str) or not probe_cmd.strip():
-              print("::error::.log-contract.json missing non-empty string 'probe_command'.")
+          probe_spec, probe_errors = resolve_log_probe_contract(contract)
+          if probe_errors:
+              for err in probe_errors:
+                  print(f"::error::{err}")
               sys.exit(1)
+
+          try:
+              repo_root = subprocess.run(
+                  ["git", "rev-parse", "--show-toplevel"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              ).stdout.strip()
+          except Exception:
+              repo_root = ""
+          if not repo_root:
+              print("::error::Unable to locate the Git repository root to verify the log probe script.")
+              sys.exit(1)
+
+          probe_script = probe_spec["script"]
+          tracked_mode = tracked_probe_file_mode(repo_root, "HEAD", probe_script)
+          if tracked_mode == "120000":
+              print(f"::error::.log-contract.json probe script must not be a symbolic link: {probe_script}")
+              sys.exit(1)
+          if tracked_mode not in {"100644", "100755"}:
+              print(f"::error::.log-contract.json probe script must be a tracked regular file in Git: {probe_script}")
+              sys.exit(1)
+
+          probe_abs = os.path.join(repo_root, probe_script)
+          real_root = os.path.realpath(repo_root)
+          try:
+              lstat_mode = os.lstat(probe_abs).st_mode
+              real_script = os.path.realpath(probe_abs)
+              in_repo = os.path.commonpath([real_root, real_script]) == real_root
+          except (OSError, ValueError):
+              lstat_mode = None
+              in_repo = False
+          if os.path.islink(probe_abs) or lstat_mode is None or not stat.S_ISREG(lstat_mode) or not in_repo:
+              print(f"::error::.log-contract.json probe script must be an in-repo regular file and not a symlink: {probe_script}")
+              sys.exit(1)
+
+          runtime = probe_spec["runtime"]
+          if runtime == "lua":
+              runtime_bin = shutil.which("lua") or shutil.which("lua5.1")
+          else:
+              runtime_bin = shutil.which(runtime)
+          if not runtime_bin:
+              print(f"::error::Required runtime {runtime!r} for the log contract probe was not found in PATH.")
+              sys.exit(1)
+          probe_argv = [runtime_bin, probe_abs, *probe_spec["args"]]
 
           service_name = f"ci-probe-{secrets.token_hex(4)}"
           trace_id = f"trace-{secrets.token_hex(6)}"
@@ -394,8 +643,8 @@ jobs:
 
           try:
               proc = subprocess.run(
-                  probe_cmd,
-                  shell=True,
+                  probe_argv,
+                  shell=False,
                   env=env,
                   stdout=subprocess.PIPE,
                   stderr=subprocess.STDOUT,
@@ -404,11 +653,11 @@ jobs:
                   check=False,
               )
           except subprocess.TimeoutExpired:
-              print("::error::Log contract probe_command timed out after 60s.")
+              print("::error::Log contract probe timed out after 60s.")
               sys.exit(1)
 
           if proc.returncode != 0:
-              print(f"::error::Log contract probe_command exited with code {proc.returncode}.")
+              print(f"::error::Log contract probe exited with code {proc.returncode}.")
               if proc.stdout:
                   print(proc.stdout)
               sys.exit(1)
@@ -862,6 +1111,208 @@ jobs:
 
           runtime_exts = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".go", ".rb")
 
+          # --- log probe contract helpers (keep in sync between test probe validator and diff-guard) ---
+          PROBE_RUNTIME_BY_EXT = {
+              ".py": "python3",
+              ".js": "node",
+              ".mjs": "node",
+              ".cjs": "node",
+              ".lua": "lua",
+              ".sh": "bash",
+          }
+          PROBE_LEGACY_RUNTIME_EXTS = {
+              "python3": {".py"},
+              "node": {".js", ".mjs", ".cjs"},
+              "bash": {".sh"},
+              "lua": {".lua"},
+              "lua5.1": {".lua"},
+          }
+          PROBE_FORBIDDEN_ARG_FLAGS = {
+              "-c", "-e", "-p", "-m", "-r", "--eval", "--print", "--require",
+              "--import", "--loader", "--experimental-loader", "--input-type",
+              "--check", "--command", "-i", "--interactive",
+          }
+          PROBE_ARG_MAX_COUNT = 32
+          PROBE_ARG_MAX_LEN = 256
+          PROBE_SCRIPT_MAX_LEN = 512
+          PROBE_CONTROL_CHARS = set(chr(c) for c in list(range(0, 32)) + [127])
+          PROBE_PATH_FORBIDDEN_CHARS = PROBE_CONTROL_CHARS | set("\\;&|$`<>(){}[]*?!'\"~:")
+          PROBE_ARG_FORBIDDEN_CHARS = PROBE_CONTROL_CHARS | set("\\;&|$`<>()'\"")
+
+
+          def _probe_validate_script_path(raw):
+              if not isinstance(raw, str) or not raw:
+                  return None, ".log-contract.json probe script path must be a non-empty string."
+              if len(raw) > PROBE_SCRIPT_MAX_LEN:
+                  return None, ".log-contract.json probe script path is too long."
+              if raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+                  return None, f".log-contract.json probe script path must be relative (got {raw!r})."
+              if "\\" in raw:
+                  return None, f".log-contract.json probe script path must not contain backslashes (got {raw!r})."
+              if any(ch in PROBE_PATH_FORBIDDEN_CHARS for ch in raw):
+                  return None, f".log-contract.json probe script path contains forbidden characters (got {raw!r})."
+              if raw.startswith("-"):
+                  return None, f".log-contract.json probe script path must not start with '-': {raw!r}"
+              segs = raw.split("/")
+              if any(seg in ("", ".", "..") for seg in segs) or posixpath.normpath(raw) != raw:
+                  return None, f".log-contract.json probe script path must be normalized, without '.'/'..' or empty segments: {raw!r}"
+              if any(seg == ".git" for seg in segs):
+                  return None, f".log-contract.json probe script path must not point into .git: {raw!r}"
+              ext = posixpath.splitext(raw)[1].lower()
+              if ext not in PROBE_RUNTIME_BY_EXT:
+                  return None, (
+                      f".log-contract.json probe script extension {ext!r} is not supported "
+                      f"(allowed: {', '.join(sorted(PROBE_RUNTIME_BY_EXT))})."
+                  )
+              return raw, None
+
+
+          def _probe_forbidden_arg_flag(arg):
+              flag = arg.split("=", 1)[0].lower()
+              if flag in PROBE_FORBIDDEN_ARG_FLAGS:
+                  return True
+              if re.fullmatch(r"-[A-Za-z]{1,4}", flag) and (set(flag[1:]) & set("cepmr")):
+                  return True
+              return False
+
+
+          def _probe_validate_args(raw_args):
+              if not isinstance(raw_args, list):
+                  return None, ".log-contract.json 'probe_args' must be a list of strings."
+              if len(raw_args) > PROBE_ARG_MAX_COUNT:
+                  return None, f".log-contract.json 'probe_args' accepts at most {PROBE_ARG_MAX_COUNT} items."
+              args = []
+              for item in raw_args:
+                  if not isinstance(item, str) or not item:
+                      return None, ".log-contract.json 'probe_args' items must be non-empty strings."
+                  if len(item) > PROBE_ARG_MAX_LEN:
+                      return None, f".log-contract.json probe argument is too long: {item[:40]!r}"
+                  if any(ch in PROBE_ARG_FORBIDDEN_CHARS for ch in item):
+                      return None, f".log-contract.json probe argument contains forbidden characters or shell metacharacters: {item!r}"
+                  if _probe_forbidden_arg_flag(item):
+                      return None, f".log-contract.json probe argument {item!r} is a forbidden interpreter code-execution option."
+                  args.append(item)
+              return args, None
+
+
+          def _parse_legacy_probe_command(raw):
+              if not isinstance(raw, str) or not raw.strip():
+                  return None, ".log-contract.json 'probe_command' must be a non-empty string."
+              if len(raw) > 512:
+                  return None, ".log-contract.json 'probe_command' is too long."
+              if raw != raw.strip():
+                  return None, ".log-contract.json 'probe_command' must not have leading or trailing whitespace."
+              if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                  return None, ".log-contract.json 'probe_command' must be a single line without control characters."
+              tokens = raw.split()
+              head = tokens[0]
+              rest = tokens[1:]
+              runtime = None
+              if head.startswith("./"):
+                  raw_script = head[2:]
+              elif head in PROBE_LEGACY_RUNTIME_EXTS:
+                  if not tokens[1:]:
+                      return None, f".log-contract.json 'probe_command' runtime {head!r} is missing a probe script path."
+                  raw_script = tokens[1]
+                  rest = tokens[2:]
+                  runtime = head
+                  if raw_script.startswith("./"):
+                      raw_script = raw_script[2:]
+              elif head.startswith("/") or "\\" in head or re.match(r"^[A-Za-z]:", head):
+                  return None, f".log-contract.json 'probe_command' must not use an absolute or backslash executable path: {head!r}"
+              else:
+                  return None, (
+                      f".log-contract.json 'probe_command' executable {head!r} is not allowed; "
+                      "use python3/node/bash/lua with an in-repo script, a './' script path, "
+                      "or prefer structured 'probe_script'/'probe_args'."
+                  )
+              script, err = _probe_validate_script_path(raw_script)
+              if err:
+                  return None, err
+              ext = posixpath.splitext(script)[1].lower()
+              if runtime is not None and ext not in PROBE_LEGACY_RUNTIME_EXTS[runtime]:
+                  return None, f".log-contract.json 'probe_command' runtime {runtime!r} does not support {ext!r} probe scripts."
+              args, err = _probe_validate_args(rest)
+              if err:
+                  return None, err
+              return {"script": script, "args": args, "runtime": PROBE_RUNTIME_BY_EXT[ext]}, None
+
+
+          def resolve_log_probe_contract(contract):
+              """Resolve .log-contract.json probe fields into a safe argv spec (script, args, runtime)."""
+              if not isinstance(contract, dict):
+                  return None, [".log-contract.json must be a JSON object."]
+              errors = []
+              unknown = sorted(
+                  k for k in contract
+                  if isinstance(k, str) and k.startswith("probe_")
+                  and k not in {"probe_script", "probe_args", "probe_command"}
+              )
+              if unknown:
+                  errors.append(f".log-contract.json contains unsupported probe field(s): {', '.join(unknown)}")
+              has_script = "probe_script" in contract
+              has_command = "probe_command" in contract
+              if "probe_args" in contract and not has_script:
+                  errors.append(".log-contract.json 'probe_args' requires structured 'probe_script'.")
+              structured = None
+              legacy = None
+              if has_script:
+                  raw_script = contract.get("probe_script")
+                  script, err = _probe_validate_script_path(raw_script)
+                  if err:
+                      errors.append(err)
+                  else:
+                      if "probe_args" in contract:
+                          args, err = _probe_validate_args(contract.get("probe_args"))
+                      else:
+                          args, err = [], None
+                      if err:
+                          errors.append(err)
+                      else:
+                          structured = {
+                              "script": script,
+                              "args": args,
+                              "runtime": PROBE_RUNTIME_BY_EXT[posixpath.splitext(script)[1].lower()],
+                          }
+              if has_command:
+                  legacy, err = _parse_legacy_probe_command(contract.get("probe_command"))
+                  if err:
+                      errors.append(err)
+              if not has_script and not has_command:
+                  errors.append(
+                      ".log-contract.json must define structured 'probe_script' (preferred) or a safe legacy 'probe_command'."
+                  )
+              if structured is not None and legacy is not None:
+                  if structured["script"] != legacy["script"] or structured["args"] != legacy["args"]:
+                      errors.append(
+                          ".log-contract.json 'probe_script'/'probe_args' must match the legacy 'probe_command' when both are present."
+                      )
+              if errors:
+                  return None, errors
+              return structured or legacy, []
+
+
+          def tracked_probe_file_mode(repo_root, ref, path):
+              try:
+                  raw = subprocess.check_output(
+                      ["git", "-c", "core.quotePath=false", "ls-tree", "-z", ref, "--", path],
+                      cwd=repo_root,
+                      stderr=subprocess.DEVNULL,
+                  )
+              except Exception:
+                  return None
+              for entry in raw.split(b"\0"):
+                  if not entry or b"\t" not in entry:
+                      continue
+                  meta_b, path_b = entry.split(b"\t", 1)
+                  if path_b.decode("utf-8", "surrogateescape") != path:
+                      continue
+                  parts = meta_b.decode("utf-8", "replace").split()
+                  if len(parts) >= 3 and parts[1] == "blob":
+                      return parts[0]
+              return None
+          # --- end log probe contract helpers ---
+
           # 10. Mandatory .log-contract.json check (config-only exemption requires zero runtime source files)
           if os.environ.get("LIGHT_MODE") != "true":
               require_log_contract = os.environ.get("REQUIRE_LOG_CONTRACT", "true").strip().lower() != "false"
@@ -972,9 +1423,19 @@ jobs:
                               svc_re = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
                               if not isinstance(svcs, list) or not svcs or any(not isinstance(s, str) or not svc_re.fullmatch(s) for s in svcs):
                                   errors.append(".log-contract.json 'services' must be a non-empty list of valid service identifiers.")
-                              pc = contract.get("probe_command")
-                              if not isinstance(pc, str) or not pc.strip():
-                                  errors.append(".log-contract.json 'probe_command' must be a non-empty string.")
+                              probe_spec, probe_errors = resolve_log_probe_contract(contract)
+                              errors.extend(probe_errors)
+                              if probe_spec is not None:
+                                  probe_mode = tracked_probe_file_mode(os.getcwd(), head_ref, probe_spec["script"])
+                                  if probe_mode == "120000":
+                                      errors.append(
+                                          f".log-contract.json probe script must not be a symbolic link: {probe_spec['script']}"
+                                      )
+                                  elif probe_mode not in {"100644", "100755"}:
+                                      errors.append(
+                                          ".log-contract.json probe script must be a tracked regular file in Git: "
+                                          f"{probe_spec['script']}"
+                                      )
 
           # 11. Forbid compose logging driver: none in head_ref
           compose_names = {"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}
