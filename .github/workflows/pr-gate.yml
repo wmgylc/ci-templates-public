@@ -1069,7 +1069,7 @@ jobs:
               return None
           # --- end log probe contract helpers ---
           # --- end module: scripts/gate/_probe_contract.py ---
-          import datetime, http.client, importlib, json, os, posixpath, re, shutil, subprocess, sys, tempfile, urllib.error, urllib.request
+          import ast, datetime, http.client, importlib, json, os, posixpath, re, shutil, subprocess, sys, tempfile, urllib.error, urllib.request
 
 
           base_sha = os.environ["BASE_SHA"]
@@ -1163,9 +1163,15 @@ jobs:
 
           if os.environ.get("LIGHT_MODE") != "true":
               if max_lines > 0 and total_lines > max_lines:
-                  errors.append(f"PR diff ({total_lines} lines) exceeds max_diff_lines ({max_lines}). Split into smaller PRs.")
+                  errors.append(
+                      f"PR diff ({total_lines} lines) exceeds max_diff_lines ({max_lines}). Split into smaller PRs. "
+                      "Check whether lockfiles, minified bundles, or large generated/data files were accidentally committed."
+                  )
               if max_changed_files > 0 and counted_files > max_changed_files:
-                  errors.append(f"PR diff ({counted_files} files) exceeds max_changed_files ({max_changed_files}). Split into smaller PRs.")
+                  errors.append(
+                      f"PR diff ({counted_files} files) exceeds max_changed_files ({max_changed_files}). Split into smaller PRs. "
+                      "Check whether generated/vendor/data files were accidentally committed."
+                  )
 
           # 3. Protected paths (check both old and new paths)
           if protected and "allow-protected-paths" not in labels:
@@ -1175,7 +1181,10 @@ jobs:
                       if candidate and any(candidate == p or candidate.startswith(p.rstrip("/") + "/") for p in protected):
                           hits.append(candidate)
               if hits:
-                  errors.append(f"Protected paths modified without 'allow-protected-paths' label: {sorted(set(hits))}")
+                  errors.append(
+                      f"Protected paths modified without 'allow-protected-paths' label: {sorted(set(hits))}. "
+                      "Revert changes under protected paths, or add the 'allow-protected-paths' label to this PR after review."
+                  )
 
           # 4. Path sanity check (reject quotes, backslashes, control chars, .., leading/trailing spaces)
           bad_chars_re = re.compile(r'[\"\'\\\x00-\x1f\x7f]')
@@ -1262,7 +1271,10 @@ jobs:
                       or base_name.startswith(("id_rsa", "id_ed25519"))
                       or ".ssh" in segs
                   ):
-                      errors.append(f"Sensitive credential/env file is forbidden in git: {path}")
+                      errors.append(
+                          f"Sensitive credential/env file is forbidden in git: {path}. "
+                          "Remove it from git (`git rm --cached`), add it to .gitignore, and keep only placeholder templates (.env.example / .env.sample / .env.template)."
+                      )
 
               scan_paths = [p for st, _old_p, p in changes if st != "D"]
               if scan_paths:
@@ -1294,7 +1306,10 @@ jobs:
                           for rule_name, rule_re in secret_rules:
                               for match in rule_re.finditer(content):
                                   if not placeholder_re.search(match.group(0)):
-                                      errors.append(f"Secret pattern [{rule_name}] detected at {cur_file}:{cur_line}")
+                                      errors.append(
+                                          f"Secret pattern [{rule_name}] detected at {cur_file}:{cur_line}. "
+                                          "Read credentials from environment variables (`os.environ` / `process.env`) or replace with an obvious placeholder like `your-example-placeholder`."
+                                      )
                                       break
                           cur_line += 1
 
@@ -1319,7 +1334,7 @@ jobs:
                           blob = git_bytes(["show", f"{head_ref}:{yp}"]).decode("utf-8")
                           yaml.safe_load(blob)
                       except Exception as exc:
-                          errors.append(f"Invalid YAML syntax in {yp}: {exc}")
+                          errors.append(f"Invalid YAML syntax in {yp}: {exc}. Fix YAML indentation, colons, or unclosed quotes/brackets.")
               finally:
                   if yaml_tmp is not None:
                       yaml_tmp.cleanup()
@@ -1364,12 +1379,15 @@ jobs:
                               (ln for ln in err_lines if "SyntaxError" in ln),
                               err_lines[0] if err_lines else f"exit code {proc.returncode}",
                           )
-                          errors.append(f"Invalid JS syntax in {jp}: {detail}")
+                          errors.append(f"Invalid JS syntax in {jp}: {detail}. Run `node --check {jp}` locally to verify.")
 
           # 9. Root deploy.sh regular-file check (unconditionally required for all repositories)
           deploy_entry = git_bytes(["ls-tree", head_ref, "--", "deploy.sh"]).decode("utf-8", "replace").strip()
           if not deploy_entry.startswith(("100644 blob ", "100755 blob ")):
-              errors.append("Root deploy.sh must be tracked in Git as a regular file (mode 100644 or 100755).")
+              errors.append(
+                  "Root deploy.sh must be tracked in Git as a regular file (mode 100644 or 100755). "
+                  "Add a regular executable deploy.sh at repository root (e.g. `#!/usr/bin/env bash` with `exit 0` for no-op repos) instead of a symlink."
+              )
 
           runtime_exts = DIFF_GUARD_RUNTIME_EXTS
 
@@ -1388,12 +1406,16 @@ jobs:
                       more = f" (+{len(runtime_sources) - 5} more)" if len(runtime_sources) > 5 else ""
                       errors.append(
                           f"Repository contains runtime source files ({sample}{more}); "
-                          "require_log_contract=false is only allowed for pure config-only repositories."
+                          "require_log_contract=false is only allowed for pure config-only repositories. "
+                          "Add a valid root .log-contract.json (with schema_version=1, logger_module, services, and probe_script) and enable require_log_contract, or remove runtime source files."
                       )
               else:
                   contract_entry = git_bytes(["ls-tree", head_ref, "--", ".log-contract.json"]).decode("utf-8", "replace").strip()
                   if not contract_entry.startswith(("100644 blob ", "100755 blob ")):
-                      errors.append("Root .log-contract.json must be tracked in Git as a regular file (mode 100644 or 100755).")
+                      errors.append(
+                          "Root .log-contract.json must be tracked in Git as a regular file (mode 100644 or 100755). "
+                          "Commit .log-contract.json with `schema_version: 1`, `logger_module`, `services`, and `probe_script`."
+                      )
                   else:
                       try:
                           contract_raw = git_bytes(["show", f"{head_ref}:.log-contract.json"]).decode("utf-8")
@@ -1406,18 +1428,27 @@ jobs:
                           else:
                               sv = contract.get("schema_version")
                               if isinstance(sv, bool) or sv != 1:
-                                  errors.append(".log-contract.json 'schema_version' must be integer 1.")
+                                  errors.append(".log-contract.json 'schema_version' must be integer 1 (set `\"schema_version\": 1`).")
                               lm = contract.get("logger_module")
                               if not isinstance(lm, str) or not lm.strip():
-                                  errors.append(".log-contract.json 'logger_module' must be a non-empty string.")
+                                  errors.append(
+                                      ".log-contract.json 'logger_module' must be a non-empty string "
+                                      "(e.g. `\"logger_module\": \"src/log_contract.py\"`)."
+                                  )
                               else:
                                   lm_norm = posixpath.normpath(lm.strip())
                                   if lm_norm.startswith(("/", "..")) or lm_norm == ".":
-                                      errors.append(f".log-contract.json 'logger_module' path is invalid: {lm!r}")
+                                      errors.append(
+                                          f".log-contract.json 'logger_module' path is invalid: {lm!r}. "
+                                          "Use a normalized repository-relative path without leading '/' or '..'."
+                                      )
                                   else:
                                       lm_entry = git_bytes(["ls-tree", head_ref, "--", lm_norm]).decode("utf-8", "replace").strip()
                                       if not lm_entry.startswith(("100644 blob ", "100755 blob ")):
-                                          errors.append(f".log-contract.json 'logger_module' does not exist as a tracked regular file: {lm_norm}")
+                                          errors.append(
+                                              f".log-contract.json 'logger_module' does not exist as a tracked regular file: {lm_norm}. "
+                                              "Create/commit that structured JSON stdout logger file or update `logger_module`."
+                                          )
                                       else:
                                           candidate_callers = [
                                               p for p in head_tree
@@ -1477,12 +1508,16 @@ jobs:
                                           if not referenced:
                                               errors.append(
                                                   f"Orphan logger_module {lm_norm!r}: no non-test, non-probe runtime source file references "
-                                                  f"{lm_base!r} or {lm_stem!r}. Real business/runtime code must import or call logger_module."
+                                                  f"{lm_base!r} or {lm_stem!r}. Real business/runtime code must import or call logger_module "
+                                                  f"(e.g. call `{lm_stem}.emit(...)` / structured stdout logging from runtime modules, not only tests or probes)."
                                               )
                               svcs = contract.get("services")
                               svc_re = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
                               if not isinstance(svcs, list) or not svcs or any(not isinstance(s, str) or not svc_re.fullmatch(s) for s in svcs):
-                                  errors.append(".log-contract.json 'services' must be a non-empty list of valid service identifiers.")
+                                  errors.append(
+                                      ".log-contract.json 'services' must be a non-empty list of valid service identifiers "
+                                      "(matching `^[a-z0-9][a-z0-9._-]{0,63}$`, e.g. `[\"my-service\"]`)."
+                                  )
                               probe_spec, probe_errors = resolve_log_probe_contract(contract)
                               errors.extend(probe_errors)
                               if probe_spec is not None:
@@ -1506,7 +1541,10 @@ jobs:
                   except Exception:
                       continue
                   if re.search(r"(?im)^\s*driver:\s*[\"']?none[\"']?\s*(?:#.*)?$", cblob):
-                      errors.append(f"Compose logging driver 'none' is forbidden: {cp}")
+                      errors.append(
+                          f"Compose logging driver 'none' is forbidden: {cp}. "
+                          "Remove `driver: none` or switch to `json-file` / stdout logging so container logs stay observable."
+                      )
 
           # 12. Block newly added log blackholes in deploy.sh and runtime source files
           blackhole_paths = [
@@ -1544,15 +1582,136 @@ jobs:
                           if cur_file == "deploy.sh":
                               code_part = content.split("#", 1)[0]
                               if deploy_log_re.search(code_part) and "# log-contract: allow-file-log" not in content:
-                                  errors.append(f"Log file redirection in deploy.sh requires '# log-contract: allow-file-log': {cur_file}:{cur_line}")
+                                  errors.append(
+                                      f"Log file redirection in deploy.sh requires '# log-contract: allow-file-log': {cur_file}:{cur_line}. "
+                                      "Write structured logs to stdout/stderr instead, or append `# log-contract: allow-file-log` on the same line if file archival is required."
+                                  )
                           elif cur_file.lower().endswith(runtime_exts) and not is_test_source(cur_file):
                               tok = "#" if cur_file.lower().endswith((".py", ".rb")) else "//"
                               code_part = content.split(tok, 1)[0]
                               if sink_re.search(code_part) and "# log-contract: allow-file-log" not in content and "// log-contract: allow-file-log" not in content:
-                                  errors.append(f"File-based log sink requires 'log-contract: allow-file-log' annotation: {cur_file}:{cur_line}")
+                                  errors.append(
+                                      f"File-based log sink requires 'log-contract: allow-file-log' annotation: {cur_file}:{cur_line}. "
+                                      "Replace file log sinks with `log_contract.emit` / structured stdout logging, or annotate the same line with `# log-contract: allow-file-log` (or `// log-contract: allow-file-log`)."
+                                  )
                       cur_line += 1
 
-          # 13. Single active PR & 24h closed-unmerged replacement guard
+          # 13. Block newly added `import yaml` / `from yaml import ...` when repository manifests do not declare PyYAML
+          _py_skip_dirs = {"node_modules", "dist", "build", "vendor", "__pycache__"}
+          _py_added_paths = [
+              p for st, _old_p, p in changes
+              if st != "D"
+              and p.lower().endswith(".py")
+              and not is_test_source(p)
+              and not any(seg.lower() in _py_skip_dirs for seg in p.split("/")[:-1])
+          ]
+          if _py_added_paths:
+              _py_manifest_exact = {
+                  "pyproject.toml", "setup.cfg", "setup.py", "pipfile",
+                  "uv.lock", "poetry.lock", "environment.yml", "environment.yaml",
+              }
+              _pyyaml_decl_re = re.compile(r"(?<![a-z0-9_-])pyyaml(?![a-z0-9_-])", re.I)
+              _yaml_import_line_re = re.compile(
+                  r"^\s*(?:import\s+(?:[A-Za-z0-9_.]+\s*,\s*)*yaml(?:\.[A-Za-z0-9_.]+)?(?:\s+as\s+[A-Za-z0-9_]+)?(?:\s*,|\s*$|\s*;)"
+                  r"|from\s+yaml(?:\.[A-Za-z0-9_.]+)?\s+import\b)"
+              )
+
+              def _is_py_manifest(path):
+                  base = posixpath.basename(path).lower()
+                  return base in _py_manifest_exact or (base.startswith("requirements") and base.endswith(".txt"))
+
+              def _manifest_scope(path):
+                  parent = posixpath.dirname(path)
+                  if posixpath.basename(parent).lower() == "requirements":
+                      return posixpath.dirname(parent)
+                  return parent
+
+              _manifest_paths = [p for p in head_tree if _is_py_manifest(p)]
+              _manifest_cache = {}
+
+              def _has_declared_pyyaml(py_path):
+                  for mp in _manifest_paths:
+                      scope = _manifest_scope(mp)
+                      if scope and not py_path.startswith(scope + "/"):
+                          continue
+                      if mp not in _manifest_cache:
+                          try:
+                              m_text = git_bytes(["show", f"{head_ref}:{mp}"]).decode("utf-8", "replace")
+                          except Exception:
+                              m_text = ""
+                          _manifest_cache[mp] = bool(_pyyaml_decl_re.search(m_text))
+                      if _manifest_cache[mp]:
+                          return True
+                  return False
+
+              def _find_added_yaml_imports(py_path, source_text, added_lines):
+                  if not added_lines:
+                      return []
+                  try:
+                      tree = ast.parse(source_text, filename=py_path)
+                  except SyntaxError:
+                      hits = []
+                      lines = source_text.splitlines()
+                      for lineno in sorted(added_lines):
+                          if 1 <= lineno <= len(lines):
+                              raw = lines[lineno - 1]
+                              stripped = raw.lstrip()
+                              if not stripped or stripped.startswith(("#", '"', "'")):
+                                  continue
+                              code_part = raw.split("#", 1)[0]
+                              if _yaml_import_line_re.match(code_part):
+                                  hits.append(lineno)
+                      return hits
+                  hits = set()
+                  for node in ast.walk(tree):
+                      if isinstance(node, ast.Import):
+                          if any(alias.name == "yaml" or alias.name.startswith("yaml.") for alias in node.names):
+                              if node.lineno in added_lines:
+                                  hits.add(node.lineno)
+                      elif isinstance(node, ast.ImportFrom):
+                          if node.level == 0 and (node.module == "yaml" or (node.module or "").startswith("yaml.")):
+                              if node.lineno in added_lines:
+                                  hits.add(node.lineno)
+                  return sorted(hits)
+
+              _py_patch = subprocess.check_output(
+                  ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", *diff_range, "--", *_py_added_paths]
+              ).decode("utf-8", "replace")
+              _added_by_py = {}
+              _cur_py = ""
+              _cur_py_line = 0
+              for _pline in _py_patch.splitlines():
+                  if _pline.startswith("+++ b/"):
+                      _cur_py = _pline[6:]
+                      _added_by_py.setdefault(_cur_py, set())
+                      continue
+                  if _pline.startswith("+++ "):
+                      _cur_py = ""
+                      continue
+                  if _pline.startswith("@@ "):
+                      _pm = re.search(r"\+(\d+)", _pline)
+                      _cur_py_line = int(_pm.group(1)) if _pm else 0
+                      continue
+                  if _pline.startswith("+") and not _pline.startswith("+++") and _cur_py:
+                      _added_by_py[_cur_py].add(_cur_py_line)
+                      _cur_py_line += 1
+
+              for _py_path, _added_lines in sorted(_added_by_py.items()):
+                  if not _added_lines:
+                      continue
+                  try:
+                      _py_src = git_bytes(["show", f"{head_ref}:{_py_path}"]).decode("utf-8", "replace")
+                  except Exception:
+                      continue
+                  _yaml_hits = _find_added_yaml_imports(_py_path, _py_src, _added_lines)
+                  if _yaml_hits and not _has_declared_pyyaml(_py_path):
+                      for _hit_ln in _yaml_hits:
+                          errors.append(
+                              f"{_py_path}:{_hit_ln}: 检测到新增 `import yaml`，但仓库依赖清单未声明 `PyYAML`；"
+                              "请改用 Python 纯标准库，或在 `pyproject.toml` / `requirements.txt` 中显式声明 `PyYAML`。"
+                          )
+
+          # 14. Single active PR & 24h closed-unmerged replacement guard
           enforce_single_pr = os.environ.get("ENFORCE_SINGLE_PR", "").strip().lower() == "true"
           light_mode_on = os.environ.get("LIGHT_MODE", "").strip().lower() == "true"
           pr_is_draft = os.environ.get("PR_IS_DRAFT", "").strip().lower() == "true"
@@ -2102,7 +2261,11 @@ jobs:
                                   category="log-contract",
                                   rule="bare_output",
                                   title="禁止使用裸 print() 替代统一结构化 JSON 日志",
-                                  detail="检测到非测试运行源码新增裸 print() 调用；请改用项目 logger_module 输出单行 JSON。",
+                                  detail=(
+                                      "检测到非测试运行源码新增裸 print() 调用；请改用项目 logger_module"
+                                      "（如 `log_contract.emit(...)` / `logger.info(...)`）向 stdout 输出单行结构化 JSON；"
+                                      "若确为 CLI 标准输出用途，请在同行加 `# log-contract: allow-bare-print`。"
+                                  ),
                               ))
                       elif in_scope(lineno) and full_name == "logging.basicConfig":
                           if not _line_has_marker(lines, lineno, ALLOW_BARE_PRINT_MARKER):
@@ -2113,7 +2276,10 @@ jobs:
                                   category="log-contract",
                                   rule="bare_output",
                                   title="禁止使用 logging.basicConfig() 默认文本格式",
-                                  detail="检测到 logging.basicConfig()；请使用统一 JSON Formatter。",
+                                  detail=(
+                                      "检测到 logging.basicConfig()；请改用项目 logger_module 的统一 JSON Formatter"
+                                      "（如 `log_contract.emit(...)`）向 stdout 输出结构化日志。"
+                                  ),
                               ))
 
                       if in_scope(lineno) and short_name in {
@@ -2127,7 +2293,10 @@ jobs:
                                   category="log-contract",
                                   rule="file_log_sink",
                                   title=f"禁止绕过标准流写入私有日志文件（{short_name}）",
-                                  detail="若确需归档，请在同行添加 `# log-contract: allow-file-log` 说明理由。",
+                                  detail=(
+                                      "请改用项目 logger_module（如 `log_contract.emit(...)`）输出结构化日志到 stdout；"
+                                      "若确需本地归档，请在同行添加 `# log-contract: allow-file-log` 说明理由。"
+                                  ),
                               ))
 
                       if in_scope(lineno) and (short_name.lower() in LOG_FUNC_NAMES or full_name.lower().startswith(("log.", "logger.", "logging."))):
@@ -2145,7 +2314,10 @@ jobs:
                                           if hit == "secret_literal"
                                           else f"日志调用可能输出敏感凭据字段（{hit}）"
                                       ),
-                                      detail="请仅输出布尔状态（如 has_token）、长度或脱敏后的摘要，严禁打入明文凭据。",
+                                      detail=(
+                                          "请改用布尔状态或脱敏摘要（如 `has_token=bool(token)`、`len(...)` 或 `redact(...)`）"
+                                          "传入结构化日志，严禁打入明文凭据。"
+                                      ),
                                   ))
                                   break
                           if include_heuristics:
@@ -2161,7 +2333,7 @@ jobs:
                                               category="security",
                                               rule="secret_in_log",
                                               title=f"日志关键字参数可能泄露敏感字段（{kw.arg}）",
-                                              detail="请脱敏或移除敏感字段。",
+                                              detail="请移除该敏感参数，或改传布尔/脱敏字段（如 `has_token=bool(...)`、`redact(...)`）。",
                                           ))
                                           break
 
@@ -2179,7 +2351,11 @@ jobs:
                               category="log-contract",
                               rule="swallowed_exception",
                               title="except 块直接 pass 吞掉异常且未记录 error 日志",
-                              detail="请记录带 error_type 的 error 事件日志，或向上抛出；确需忽略请同行注明 `# log-contract: allow-swallow`。",
+                              detail=(
+                                  "请调用结构化日志记录带 `error_type` 的 error 事件"
+                                  "（如 `log_contract.emit(level='error', error_type=type(exc).__name__, ...)`）或向上 `raise`；"
+                                  "确需忽略请同行注明 `# log-contract: allow-swallow`。"
+                              ),
                           ))
                       elif not _handler_logs_or_raises(node):
                           has_return_or_break = any(
@@ -2193,7 +2369,10 @@ jobs:
                                   category="log-contract",
                                   rule="swallowed_exception",
                                   title="except 块吞掉异常且未记录 error 事件日志",
-                                  detail="检测到异常处理块既未 raise 也未调用日志方法记录错误。",
+                                  detail=(
+                                      "检测到异常处理块既未 raise 也未记录错误日志；请调用项目 logger_module 记录带 `error_type` 的 error 事件"
+                                      "或向上 `raise`（确需忽略请同行注明 `# log-contract: allow-swallow`）。"
+                                  ),
                               ))
 
               return findings
@@ -2293,6 +2472,24 @@ jobs:
                   if FULL_SHA_RE.match(ref):
                       continue
 
+                  if target_low.startswith("wmgylc/ci-templates/") and allowed_repo != "wmgylc/ci-templates":
+                      pin_detail = (
+                          "检测到引用私有模板仓库 `wmgylc/ci-templates` 的可变标签；公开仓库无法跨仓拉取私有模板，"
+                          "请改用公开镜像 `wmgylc/ci-templates-public/.github/workflows/...@v1`"
+                          "（并确保仓库变量 `CI_TEMPLATES_REPO=wmgylc/ci-templates-public`，或将外部 Action 固定到 40 位 commit SHA）。"
+                      )
+                  elif target_low.startswith("wmgylc/ci-templates-public/") and allowed_repo == "wmgylc/ci-templates":
+                      pin_detail = (
+                          "私有仓库请改用 `wmgylc/ci-templates/.github/workflows/...@v1`；"
+                          "若本仓为公开仓库，请配置仓库变量 `CI_TEMPLATES_REPO=wmgylc/ci-templates-public`，"
+                          "其他外部 Action 请固定到完整 40 位 commit SHA。"
+                      )
+                  else:
+                      pin_detail = (
+                          "请将外部 `uses:` 引用固定到完整的 40 位 commit SHA（例如 `actions/checkout@<40位SHA>  # v4`）；"
+                          "仅受信任的第一方模板仓库允许使用 `@v1`（公开仓库请使用公开镜像 `wmgylc/ci-templates-public`）。"
+                      )
+
                   findings.append(StaticFinding(
                       path=path,
                       line=idx,
@@ -2300,7 +2497,7 @@ jobs:
                       category="security",
                       rule="action_unpinned_ref",
                       title=f"外部 Action/Workflow 未使用 40 位 commit SHA 固定（{uses_val}）",
-                      detail="请将外部 `uses:` 引用固定到完整的 40 位 commit SHA；仅受信任的第一方模板仓库允许使用版本标签。",
+                      detail=pin_detail,
                   ))
               return findings
 
@@ -2329,7 +2526,10 @@ jobs:
                               category="log-contract",
                               rule="bare_output",
                               title="禁止使用 console.* 裸文本输出替代统一 JSON 日志",
-                              detail="请改用项目 logger_module 输出单行 JSON。",
+                              detail=(
+                                  "请改用项目 logger_module（如 `logger.info(...)` / 结构化 stdout JSON）替代 console.* 裸文本输出；"
+                                  "确需保留请同行标注 `// log-contract: allow-bare-print`。"
+                              ),
                           ))
                   if ext == ".rs" and RUST_PRINT_RE.search(code_line):
                       if ALLOW_BARE_PRINT_MARKER not in raw_line:
@@ -2340,7 +2540,10 @@ jobs:
                               category="log-contract",
                               rule="bare_output",
                               title="禁止使用 println!/eprintln! 替代统一 JSON 日志",
-                              detail="请改用项目 logger_module 输出单行 JSON。",
+                              detail=(
+                                  "请改用项目 logger_module 输出单行 JSON 到 stdout；"
+                                  "确需保留请同行标注 `// log-contract: allow-bare-print`。"
+                              ),
                           ))
                   if ext in {".js", ".jsx", ".ts", ".tsx", ".py"} and FILE_SINK_RE.search(code_line):
                       if ALLOW_FILE_LOG_MARKER not in raw_line:
@@ -2351,7 +2554,10 @@ jobs:
                               category="log-contract",
                               rule="file_log_sink",
                               title="禁止将主运行日志写入私有持久化文件",
-                              detail="请输出至标准流；确需归档请同行标注 `log-contract: allow-file-log`。",
+                              detail=(
+                                  "请改用项目 logger_module（如 `log_contract.emit` / 结构化 stdout）输出至标准流；"
+                                  "确需本地落盘请同行标注 `log-contract: allow-file-log`。"
+                              ),
                           ))
                   if ext == ".sh" and SHELL_LOG_REDIR_RE.search(code_line):
                       if ALLOW_FILE_LOG_MARKER not in raw_line:
@@ -2362,7 +2568,10 @@ jobs:
                               category="log-contract",
                               rule="file_log_sink",
                               title="Shell 脚本禁止将日志重定向至 .log 文件",
-                              detail="确需落盘请同行标注 `# log-contract: allow-file-log`。",
+                              detail=(
+                                  "请将 Shell 日志输出到标准输出/标准错误，不要重定向到 `.log` 文件；"
+                                  "确需落盘请同行标注 `# log-contract: allow-file-log`。"
+                              ),
                           ))
                   for pat in SECRET_LITERAL_PATTERNS:
                       m = pat.search(code_line)
@@ -2374,7 +2583,7 @@ jobs:
                               category="security",
                               rule="secret_in_log",
                               title="代码行包含疑似明文密钥或凭据 URL",
-                              detail="严禁将明文密钥写入源码或日志。",
+                              detail="严禁将明文密钥写入源码或日志；请改用环境变量（`os.environ` / `process.env`）并在日志中仅输出脱敏状态。",
                           ))
                           break
 
@@ -2396,7 +2605,7 @@ jobs:
                               category="log-contract",
                               rule="swallowed_exception",
                               title="catch 块吞掉异常且未记录 error 日志",
-                              detail="请记录 error 事件日志或重新抛出；确需忽略请同行注明 `// log-contract: allow-swallow`。",
+                              detail="请在 catch 块中调用结构化日志记录带 `error_type` 的 error 事件或重新 `throw`；确需忽略请同行注明 `// log-contract: allow-swallow`。",
                           ))
 
               return findings
@@ -2422,7 +2631,7 @@ jobs:
                           category="log-contract",
                           rule="fake_probe",
                           title="探针脚本使用静态 echo/printf 假冒日志输出",
-                          detail="探针必须真实调用项目 logger_module 初始化并输出日志事件。",
+                          detail="探针禁止使用静态 echo/printf；必须真实调用项目运行时的 logger_module（如通过 `python3`/`node` 加载 `log_contract`）初始化并输出包含 `info` 与 `error` 的单行 JSON。",
                       ))
               return findings
 
