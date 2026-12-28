@@ -367,6 +367,7 @@ jobs:
         if: ${{ inputs.require_log_contract && !inputs.light_mode && github.event_name == 'pull_request' }}
         run: |
           python3 - <<'PY'
+          # <<< AUTO-GENERATED:BEGIN verify_log_probe >>>
           import datetime, json, os, posixpath, re, secrets, shutil, stat, subprocess, sys
 
           # --- log probe contract helpers (keep in sync between test probe validator and diff-guard) ---
@@ -741,6 +742,7 @@ jobs:
                   print(f"::error::{err}")
               sys.exit(1)
           print(f"Log contract probe passed ({len(lines)} records, service={service_name}, trace_id={trace_id}).")
+          # <<< AUTO-GENERATED:END verify_log_probe >>>
           PY
 
   gate:
@@ -796,6 +798,7 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           python3 - <<'PY'
+          # <<< AUTO-GENERATED:BEGIN diff_guard >>>
           import datetime, http.client, importlib, json, os, posixpath, re, shutil, subprocess, sys, tempfile, urllib.error, urllib.request
 
           base_sha = os.environ["BASE_SHA"]
@@ -1638,6 +1641,7 @@ jobs:
               for msg in errors:
                   print(f"::error::{msg}")
               sys.exit(1)
+          # <<< AUTO-GENERATED:END diff_guard >>>
           PY
 
       - name: Validate OCR secrets
@@ -1662,6 +1666,7 @@ jobs:
           OCR_REVIEW_SCOPE: ${{ inputs.ocr_review_scope }}
         run: |
           python3 - <<'PY'
+          # <<< AUTO-GENERATED:BEGIN ocr_rule >>>
           import json, os, sys
 
           review_scope = (os.environ.get("OCR_REVIEW_SCOPE") or "full").strip().lower()
@@ -1753,6 +1758,7 @@ jobs:
               json.dump(payload, fh, ensure_ascii=False, indent=2)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"rule_path={rule_path}\n")
+          # <<< AUTO-GENERATED:END ocr_rule >>>
           PY
 
       - name: Write fast static log rules script
@@ -1760,6 +1766,7 @@ jobs:
         continue-on-error: true
         if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
         run: |
+          # <<< AUTO-GENERATED:BEGIN fast_log_rules >>>
           cat <<'FAST_LOG_RULES_EOF' > "$RUNNER_TEMP/fast_log_rules.py"
           #!/usr/bin/env python3
           """Deterministic static log-contract and workflow pinning rule scanner (zero LLM calls).
@@ -2499,6 +2506,7 @@ jobs:
           if __name__ == "__main__":
               raise SystemExit(main())
           FAST_LOG_RULES_EOF
+          # <<< AUTO-GENERATED:END fast_log_rules >>>
 
       - name: Run deterministic static rules (open-code-review engine)
         id: static_rules_run
@@ -2523,6 +2531,7 @@ jobs:
         continue-on-error: true
         if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
         run: |
+          # <<< AUTO-GENERATED:BEGIN fast_review >>>
           cat <<'FAST_REVIEW_EOF' > "$RUNNER_TEMP/fast_review.py"
           #!/usr/bin/env python3
           """Single-shot concurrent code reviewer with static context packing.
@@ -3661,6 +3670,7 @@ jobs:
           if __name__ == "__main__":
               raise SystemExit(main())
           FAST_REVIEW_EOF
+          # <<< AUTO-GENERATED:END fast_review >>>
 
       - name: Run fast static rules and direct review
         id: fast_review_run
@@ -3752,6 +3762,7 @@ jobs:
           FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
         run: |
           python3 - <<'PY'
+          # <<< AUTO-GENERATED:BEGIN ocr_gate >>>
           import glob, json, os, sys, time
 
           fail_sevs = {s.strip().lower() for s in os.environ.get("FAIL_SEVS", "").split(",") if s.strip()}
@@ -3824,6 +3835,7 @@ jobs:
 
           if blockers:
               sys.exit(1)
+          # <<< AUTO-GENERATED:END ocr_gate >>>
           PY
 
       - name: Compute OCR gate summary
@@ -3914,6 +3926,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           python3 - <<'PY'
+          # <<< AUTO-GENERATED:BEGIN auto_merge >>>
           import http.client, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 
           deploy_url = os.environ.get("DEPLOY_URL", "").strip()
@@ -3972,4 +3985,5 @@ jobs:
                       continue
                   print(f"::error::Auto-merge request failed: {exc}")
                   sys.exit(1)
+          # <<< AUTO-GENERATED:END auto_merge >>>
           PY
