@@ -1893,6 +1893,8 @@ jobs:
           from dataclasses import asdict, dataclass
           from typing import Any
 
+
+          RUNTIME_EXTS = STATIC_SCAN_RUNTIME_EXTS
           CODE_SKIP_DIRS = {"node_modules", "dist", "build", "vendor", ".git", "__pycache__"}
           VALID_SCOPES = ("full", "logic")
 
