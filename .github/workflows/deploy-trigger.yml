@@ -13,16 +13,23 @@ on:
         required: false
         type: boolean
         default: true
+      deploy_gateway_url:
+        description: "Gateway base URL or /deploy endpoint URL for zero-secret OIDC deploys."
+        required: false
+        type: string
+        default: ""
+      oidc_audience:
+        description: "GitHub Actions OIDC audience for git-deploy-gateway."
+        required: false
+        type: string
+        default: "git-deploy-gateway"
     secrets:
       DEPLOY_GATEWAY_URL:
-        description: "Full HTTPS deploy endpoint URL (e.g. https://deploy.example.com:10000/deploy)."
-        required: true
+        description: "Optional HTTPS gateway base URL or /deploy endpoint URL."
+        required: false
       DEPLOY_GATEWAY_TOKEN:
-        description: "Bearer token for git-deploy-gateway."
-        required: true
-
-permissions:
-  contents: read
+        description: "Optional legacy Bearer token for git-deploy-gateway."
+        required: false
 
 jobs:
   trigger-deploy:
@@ -33,8 +40,9 @@ jobs:
     steps:
       - name: Call git-deploy-gateway and verify deployment result
         env:
-          DEPLOY_URL: ${{ secrets.DEPLOY_GATEWAY_URL }}
+          DEPLOY_URL: ${{ inputs.deploy_gateway_url || vars.DEPLOY_GATEWAY_URL || secrets.DEPLOY_GATEWAY_URL }}
           DEPLOY_TOKEN: ${{ secrets.DEPLOY_GATEWAY_TOKEN }}
+          OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
           REPO_NAME: ${{ inputs.repo_name || github.event.repository.name }}
           COMMIT_SHA: ${{ github.sha }}
           GIT_REF: ${{ github.ref }}
@@ -43,11 +51,71 @@ jobs:
           python3 - <<'PY'
           import http.client, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 
-          url = os.environ["DEPLOY_URL"].strip()
-          token = os.environ["DEPLOY_TOKEN"].strip()
-          if not url or not token:
-              print("::error::Missing DEPLOY_GATEWAY_URL or DEPLOY_GATEWAY_TOKEN secret.")
+          raw_url = os.environ.get("DEPLOY_URL", "").strip()
+          static_token = os.environ.get("DEPLOY_TOKEN", "").strip()
+          oidc_audience = os.environ.get("OIDC_AUDIENCE", "").strip() or "git-deploy-gateway"
+          if not raw_url:
+              print("::error::Missing DEPLOY_GATEWAY_URL (input/var/secret).")
               sys.exit(1)
+
+          def normalize_deploy_url(gateway_url):
+              parsed = urllib.parse.urlparse(gateway_url.strip())
+              base_path = parsed.path.rstrip("/")
+              if base_path.endswith("/deploy"):
+                  target_path = base_path
+              else:
+                  target_path = base_path + "/deploy"
+              return urllib.parse.urlunparse(parsed._replace(path=target_path, query="", fragment=""))
+
+          def fetch_oidc_token(audience):
+              req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+              req_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+              if not req_url or not req_token:
+                  return ""
+              sep = "&" if "?" in req_url else "?"
+              full_url = f"{req_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
+              req = urllib.request.Request(
+                  full_url,
+                  method="GET",
+                  headers={
+                      "Authorization": f"Bearer {req_token}",
+                      "Accept": "application/json",
+                      "User-Agent": "ci-templates-deploy-trigger/3.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              return str(data.get("value") or "").strip() if isinstance(data, dict) else ""
+
+          url = normalize_deploy_url(raw_url)
+          if static_token:
+              token = static_token
+              auth_mode = "static"
+              token_fetched_at = time.monotonic()
+          else:
+              try:
+                  token = fetch_oidc_token(oidc_audience)
+              except Exception as exc:
+                  print(f"::error::Failed to acquire GitHub OIDC token ({type(exc).__name__}): {exc}")
+                  sys.exit(1)
+              if not token:
+                  print("::error::Missing DEPLOY_GATEWAY_TOKEN and GitHub OIDC environment (declare permissions.id-token: write).")
+                  sys.exit(1)
+              auth_mode = "oidc"
+              token_fetched_at = time.monotonic()
+
+          def maybe_refresh_oidc(*, force=False):
+              global token, token_fetched_at
+              if auth_mode != "oidc":
+                  return False
+              if not force and (time.monotonic() - token_fetched_at) < 180.0:
+                  return False
+              new_token = fetch_oidc_token(oidc_audience)
+              if not new_token:
+                  return False
+              token = new_token
+              token_fetched_at = time.monotonic()
+              return True
 
           repo = os.environ["REPO_NAME"].strip()
           sha = os.environ["COMMIT_SHA"].strip()
@@ -60,11 +128,6 @@ jobs:
           }).encode("utf-8")
 
           base_parsed = urllib.parse.urlparse(url)
-          headers = {
-              "Authorization": f"Bearer {token}",
-              "Content-Type": "application/json",
-              "User-Agent": "ci-templates-deploy-trigger/2.0",
-          }
 
           def parse_error_detail(raw_body):
               try:
@@ -79,18 +142,34 @@ jobs:
           # 1. Submit deploy request, retrying 412 only while gate checks are pending
           gate_deadline = time.monotonic() + 180.0
           accepted = None
+          submit_401_refreshed = False
           while True:
+              maybe_refresh_oidc(force=False)
+              headers = {
+                  "Authorization": f"Bearer {token}",
+                  "Content-Type": "application/json",
+                  "User-Agent": "ci-templates-deploy-trigger/3.0",
+              }
               req = urllib.request.Request(url, data=payload, method="POST", headers=headers)
               try:
                   with urllib.request.urlopen(req, timeout=20) as resp:
                       body_text = resp.read().decode("utf-8", "ignore")
-                      print(f"Deploy accepted (HTTP {resp.status}): {body_text}")
+                      print(f"Deploy accepted (HTTP {resp.status}, auth={auth_mode}): {body_text}")
                       accepted = json.loads(body_text) if body_text else {}
                       break
               except urllib.error.HTTPError as exc:
                   raw_body = exc.read().decode("utf-8", "ignore")
                   gate_hdr = str(exc.headers.get("X-Deploy-Gate-State") or "").strip()
                   code, msg = parse_error_detail(raw_body)
+                  if exc.code == 401 and auth_mode == "oidc" and not submit_401_refreshed:
+                      submit_401_refreshed = True
+                      try:
+                          if maybe_refresh_oidc(force=True):
+                              print("Deploy request received HTTP 401 in OIDC mode; refreshed token and retrying once...")
+                              continue
+                      except Exception as refresh_exc:
+                          print(f"::error::Failed to refresh OIDC token ({type(refresh_exc).__name__}): {refresh_exc}")
+                          sys.exit(1)
                   if exc.code == 412 and (gate_hdr == "gate_pending" or code == "gate_pending" or "仍在运行" in msg) and time.monotonic() < gate_deadline:
                       print(f"Gate still pending ({msg}); retrying in 15s...")
                       time.sleep(15)
@@ -126,24 +205,39 @@ jobs:
               print(f"::error::Refusing cross-origin status_url: {resolved_status_url}")
               sys.exit(1)
 
-          # 2. Poll terminal status on same origin
-          poll_headers = {
-              "Authorization": f"Bearer {token}",
-              "User-Agent": "ci-templates-deploy-trigger/2.0",
-          }
+          # 2. Poll terminal status on same origin (auto-refresh OIDC JWT every 180s or on 401)
           backoff_schedule = (2, 4, 8, 10)
           poll_attempt = 0
+          poll_401_refreshed = False
           poll_deadline = time.monotonic() + 900.0
           while time.monotonic() < poll_deadline:
               delay = backoff_schedule[min(poll_attempt, len(backoff_schedule) - 1)]
               poll_attempt += 1
               time.sleep(delay)
+              try:
+                  maybe_refresh_oidc(force=False)
+              except Exception as refresh_exc:
+                  print(f"::warning::Proactive OIDC token refresh failed ({type(refresh_exc).__name__}): {refresh_exc}")
+              poll_headers = {
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "ci-templates-deploy-trigger/3.0",
+              }
               req = urllib.request.Request(resolved_status_url, method="GET", headers=poll_headers)
               try:
                   with urllib.request.urlopen(req, timeout=15) as resp:
                       rec = json.loads(resp.read().decode("utf-8", "ignore"))
+                      poll_401_refreshed = False
               except urllib.error.HTTPError as exc:
                   raw_body = exc.read().decode("utf-8", "ignore")
+                  if exc.code == 401 and auth_mode == "oidc" and not poll_401_refreshed:
+                      poll_401_refreshed = True
+                      try:
+                          if maybe_refresh_oidc(force=True):
+                              print("Poll received HTTP 401 in OIDC mode; refreshed token and retrying...")
+                              continue
+                      except Exception as refresh_exc:
+                          print(f"::error::Failed to refresh OIDC token during poll ({type(refresh_exc).__name__}): {refresh_exc}")
+                          sys.exit(1)
                   if exc.code in (502, 503, 504):
                       print(f"Gateway restarting or unavailable (HTTP {exc.code}); continuing poll for job {job_id}...")
                       continue
