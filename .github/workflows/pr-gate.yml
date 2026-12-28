@@ -368,7 +368,12 @@ jobs:
         run: |
           python3 - <<'PY'
           # <<< AUTO-GENERATED:BEGIN verify_log_probe >>>
-          import datetime, json, os, posixpath, re, secrets, shutil, stat, subprocess, sys
+          # --- module: scripts/gate/_probe_contract.py ---
+          """Shared log probe contract validation helpers for verify_log_probe.py and diff_guard.py."""
+
+          import posixpath
+          import re
+          import subprocess
 
           # --- log probe contract helpers (keep in sync between test probe validator and diff-guard) ---
           PROBE_RUNTIME_BY_EXT = {
@@ -571,6 +576,9 @@ jobs:
                       return parts[0]
               return None
           # --- end log probe contract helpers ---
+          # --- end module: scripts/gate/_probe_contract.py ---
+          import datetime, json, os, posixpath, re, secrets, shutil, stat, subprocess, sys
+
 
 
           contract_path = os.path.join(os.getcwd(), ".log-contract.json")
@@ -799,320 +807,61 @@ jobs:
         run: |
           python3 - <<'PY'
           # <<< AUTO-GENERATED:BEGIN diff_guard >>>
-          import datetime, http.client, importlib, json, os, posixpath, re, shutil, subprocess, sys, tempfile, urllib.error, urllib.request
+          # --- module: scripts/gate/_rules_common.py ---
+          """Shared path classification, runtime extensions, and secret/log-sink patterns.
 
-          base_sha = os.environ["BASE_SHA"]
-          head_sha = os.environ["HEAD_SHA"]
-          max_lines = int(os.environ.get("MAX_DIFF_LINES") or 0)
-          max_changed_files = int(os.environ.get("MAX_CHANGED_FILES") or 0)
-          protected = [p.strip() for p in os.environ.get("PROTECTED_PATHS", "").split(",") if p.strip()]
-          if ".github/workflows/" not in protected and ".github/workflows" not in protected:
-              protected.append(".github/workflows/")
-          labels = {l.strip() for l in os.environ.get("PR_LABELS", "").split(",") if l.strip()}
+          Intentional semantic distinction for `.sh` scripts (preserved for zero regression
+          across downstream repositories):
+          - DIFF_GUARD_RUNTIME_EXTS (same as BASE_RUNTIME_EXTS) intentionally EXCLUDES `.sh`
+            so pure config-only repositories containing helper shell scripts (besides deploy.sh/test.sh)
+            are not falsely flagged as having non-config runtime source files. diff_guard.py checks
+            root deploy.sh explicitly.
+          - STATIC_SCAN_RUNTIME_EXTS intentionally INCLUDES `.sh` so fast_log_rules.py continues
+            static scanning of shell scripts for log redirections and fake JSON probes.
+          """
 
-          has_merge = subprocess.run(["git", "rev-parse", "--verify", "HEAD^2"], capture_output=True).returncode == 0
-          diff_range = ["HEAD^1", "HEAD^2"] if has_merge else [f"{base_sha}...{head_sha}"]
-          base_ref = "HEAD^1" if has_merge else base_sha
-          head_ref = "HEAD" if has_merge else head_sha
+          import posixpath
+          import re
 
-          def git_bytes(args):
-              return subprocess.check_output(["git", "-c", "core.quotePath=false", *args])
+          BASE_RUNTIME_EXTS = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".go", ".rb")
+          DIFF_GUARD_RUNTIME_EXTS = BASE_RUNTIME_EXTS
+          STATIC_SCAN_RUNTIME_EXTS = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".sh", ".go", ".rb")
 
-          lockfiles = {
-              "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
-              "uv.lock", "Cargo.lock", "poetry.lock",
-          }
+          SECRET_LITERAL_PATTERNS = (
+              re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
+              re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+              re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+              re.compile(r"https?://(?:api\.day\.app|[^/\s]*bark[^/\s]*)/[A-Za-z0-9_-]{12,}"),
+          )
+          PLACEHOLDER_RE = re.compile(
+              r"(your[-_]|example|change[-_]?me|changeme|dummy|sample|fake|placeholder|xxxx|<[A-Za-z0-9_.-]+>)",
+              re.I,
+          )
+          FILE_SINK_RE = re.compile(
+              r"\b(?:logging\.FileHandler|RotatingFileHandler|TimedRotatingFileHandler|winston\.transports\.File|pino\.destination)\b"
+          )
+          SHELL_LOG_REDIR_RE = re.compile(r">>\s*[^&\s]+\.log\b|>\s*[^&\s]+\.log\b")
 
-          def is_excluded_from_diff_budget(path):
-              base = posixpath.basename(path)
-              return base in lockfiles or base.lower().endswith((".min.js", ".min.css"))
-
-          # 1. Parse NUL-terminated numstat cleanly (handles renames & special characters)
-          raw_numstat = git_bytes(["diff", "-z", "--numstat", *diff_range])
-          tokens = raw_numstat.split(b"\0")
-          if tokens and tokens[-1] == b"":
-              tokens = tokens[:-1]
-
-          total_lines = 0
-          idx = 0
-          while idx < len(tokens):
-              rec = tokens[idx].decode("utf-8", "surrogateescape")
-              idx += 1
-              if "\t" not in rec:
-                  continue
-              parts = rec.split("\t", 2)
-              if len(parts) < 3:
-                  continue
-              add_s, del_s, path_field = parts[0], parts[1], parts[2]
-              if path_field == "":
-                  # Rename/copy in -z --numstat emits empty 3rd column then old_path\0new_path\0
-                  if idx + 1 >= len(tokens):
-                      break
-                  _old_p = tokens[idx].decode("utf-8", "surrogateescape")
-                  new_p = tokens[idx + 1].decode("utf-8", "surrogateescape")
-                  idx += 2
-                  target_path = new_p
-              else:
-                  target_path = path_field
-
-              if is_excluded_from_diff_budget(target_path):
-                  continue
-              if add_s.isdigit():
-                  total_lines += int(add_s)
-              if del_s.isdigit():
-                  total_lines += int(del_s)
-
-          # 2. Parse NUL-terminated name-status cleanly
-          raw_ns = git_bytes(["diff", "-z", "--name-status", *diff_range])
-          ns_tokens = [t.decode("utf-8", "surrogateescape") for t in raw_ns.split(b"\0") if t]
-          changes = []  # list of (status_code, old_path_or_none, path)
-          i = 0
-          while i < len(ns_tokens):
-              st = ns_tokens[i]
-              i += 1
-              if st.startswith(("R", "C")):
-                  if i + 1 >= len(ns_tokens):
-                      break
-                  changes.append((st[0], ns_tokens[i], ns_tokens[i + 1]))
-                  i += 2
-              else:
-                  if i >= len(ns_tokens):
-                      break
-                  changes.append((st[0], None, ns_tokens[i]))
-                  i += 1
-
-          counted_files = sum(1 for _st, _old_p, new_p in changes if not is_excluded_from_diff_budget(new_p))
-          print(f"Changed files: {len(changes)} (counted: {counted_files}), non-lockfile changed lines: {total_lines}")
-          gh_out = os.environ.get("GITHUB_OUTPUT")
-          if gh_out:
-              with open(gh_out, "a", encoding="utf-8") as fh:
-                  fh.write(f"has_diff={'true' if changes else 'false'}\n")
-
-          errors = []
-
-          if os.environ.get("LIGHT_MODE") != "true":
-              if max_lines > 0 and total_lines > max_lines:
-                  errors.append(f"PR diff ({total_lines} lines) exceeds max_diff_lines ({max_lines}). Split into smaller PRs.")
-              if max_changed_files > 0 and counted_files > max_changed_files:
-                  errors.append(f"PR diff ({counted_files} files) exceeds max_changed_files ({max_changed_files}). Split into smaller PRs.")
-
-          # 3. Protected paths (check both old and new paths)
-          if protected and "allow-protected-paths" not in labels:
-              hits = []
-              for _st, old_p, new_p in changes:
-                  for candidate in (old_p, new_p):
-                      if candidate and any(candidate == p or candidate.startswith(p.rstrip("/") + "/") for p in protected):
-                          hits.append(candidate)
-              if hits:
-                  errors.append(f"Protected paths modified without 'allow-protected-paths' label: {sorted(set(hits))}")
-
-          # 4. Path sanity check (reject quotes, backslashes, control chars, .., leading/trailing spaces)
-          bad_chars_re = re.compile(r'[\"\'\\\x00-\x1f\x7f]')
-          for st, _old_p, path in changes:
-              if st == "D":
-                  continue
-              segs = path.split("/")
-              if not path or path.startswith("/") or path.startswith(":") or path.endswith("/") or any(s in {"", ".", ".."} for s in segs):
-                  errors.append(f"Invalid path structure: {path!r}")
-                  continue
-              if bad_chars_re.search(path):
-                  errors.append(f"Forbidden characters (quotes/backslash/control) in path: {path!r}")
-              elif any(s != s.strip() for s in segs):
-                  errors.append(f"Leading or trailing whitespace in path segment: {path!r}")
-
-          # 5. Merged-tree collision checks (case-insensitive collision, sanitized shadow dir, compose duplication)
-          def list_tree(ref):
-              raw = git_bytes(["ls-tree", "-r", "-z", "--name-only", ref])
-              return [x.decode("utf-8", "surrogateescape") for x in raw.split(b"\0") if x]
-
-          base_tree = list_tree(base_ref)
-          head_tree = list_tree(head_ref)
-
-          def case_collisions(paths):
-              seen = {}
-              bad = set()
-              for p in paths:
-                  key = p.lower()
-                  if key in seen and seen[key] != p:
-                      bad.add(p)
-                  seen.setdefault(key, p)
-              return bad
-
-          new_case = case_collisions(head_tree) - case_collisions(base_tree)
-          if new_case:
-              errors.append(f"New case-insensitive path collision(s): {sorted(new_case)}")
-
-          def dir_prefixes(paths):
-              dirs = set()
-              for p in paths:
-                  parts = p.split("/")
-                  for k in range(1, len(parts)):
-                      dirs.add("/".join(parts[:k]))
-              return dirs
-
-          base_dirs = dir_prefixes(base_tree)
-          head_dirs = dir_prefixes(head_tree)
-          new_dir_case = case_collisions(head_dirs) - case_collisions(base_dirs)
-          if new_dir_case:
-              errors.append(f"New case-insensitive directory collision(s): {sorted(new_dir_case)}")
-          new_dirs = head_dirs - base_dirs
-          all_lower_dirs = {d.lower() for d in head_dirs}
-          for d in sorted(new_dirs):
-              sanitized = re.sub(r'[^a-z0-9._/-]', "", d.lower())
-              if sanitized != d.lower() and sanitized in all_lower_dirs:
-                  errors.append(f"Suspicious shadow directory {d!r} collides with existing directory {sanitized!r}")
-
-          def compose_pair_dirs(paths):
-              by_dir = {}
-              for p in paths:
-                  parent = posixpath.dirname(p)
-                  name = posixpath.basename(p)
-                  if name in {"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}:
-                      by_dir.setdefault(parent, set()).add(name)
-              return {d for d, names in by_dir.items() if "compose.yaml" in names and bool(names & {"docker-compose.yml", "docker-compose.yaml", "compose.yml"})}
-
-          new_compose_dups = compose_pair_dirs(head_tree) - compose_pair_dirs(base_tree)
-          if new_compose_dups:
-              errors.append(f"Multiple compose filenames introduced in directory: {sorted(new_compose_dups)}")
-
-          # 6. Sensitive files & PR added-line secret scan
-          allow_secret = "allow-secret-false-positive" in labels
-          env_allowlist = {".env.example", ".env.sample", ".env.template"}
-          if not allow_secret:
-              for st, _old_p, path in changes:
-                  if st == "D":
-                      continue
-                  base_name = posixpath.basename(path)
-                  segs = path.split("/")
-                  if (
-                      base_name == ".env"
-                      or (base_name.startswith(".env.") and base_name not in env_allowlist)
-                      or base_name.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx"))
-                      or base_name.startswith(("id_rsa", "id_ed25519"))
-                      or ".ssh" in segs
-                  ):
-                      errors.append(f"Sensitive credential/env file is forbidden in git: {path}")
-
-              scan_paths = [p for st, _old_p, p in changes if st != "D"]
-              if scan_paths:
-                  patch = subprocess.check_output(
-                      ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", *diff_range, "--", *scan_paths]
-                  ).decode("utf-8", "replace")
-                  placeholder_re = re.compile(r"(your[-_]|example|change[-_]?me|changeme|dummy|sample|fake|placeholder|xxxx|<[A-Za-z0-9_.-]+>)", re.I)
-                  secret_rules = [
-                      ("private_key", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")),
-                      ("github_token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
-                      ("api_sk_token", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b")),
-                      ("bark_secret_url", re.compile(r"https?://(?:api\.day\.app|[^/\s]*bark[^/\s]*)/[A-Za-z0-9_-]{12,}")),
-                  ]
-                  cur_file = ""
-                  cur_line = 0
-                  for line in patch.splitlines():
-                      if line.startswith("+++ b/"):
-                          cur_file = line[6:]
-                          continue
-                      if line.startswith("+++ "):
-                          cur_file = ""
-                          continue
-                      if line.startswith("@@ "):
-                          m = re.search(r"\+(\d+)", line)
-                          cur_line = int(m.group(1)) if m else 0
-                          continue
-                      if line.startswith("+") and not line.startswith("+++") and cur_file:
-                          content = line[1:]
-                          for rule_name, rule_re in secret_rules:
-                              for match in rule_re.finditer(content):
-                                  if not placeholder_re.search(match.group(0)):
-                                      errors.append(f"Secret pattern [{rule_name}] detected at {cur_file}:{cur_line}")
-                                      break
-                          cur_line += 1
-
-          # 7. YAML syntax check for added/modified YAML files
-          yaml_paths = [p for st, _old_p, p in changes if st != "D" and p.endswith((".yml", ".yaml"))]
-          if yaml_paths:
-              yaml_tmp = None
-              try:
-                  try:
-                      import yaml
-                  except ModuleNotFoundError:
-                      yaml_tmp = tempfile.TemporaryDirectory(prefix="diff-guard-pyyaml-")
-                      subprocess.run(
-                          [sys.executable, "-m", "pip", "install", "--quiet", "--target", yaml_tmp.name, "pyyaml"],
-                          check=True,
-                      )
-                      sys.path.insert(0, yaml_tmp.name)
-                      importlib.invalidate_caches()
-                      import yaml
-                  for yp in yaml_paths:
-                      try:
-                          blob = git_bytes(["show", f"{head_ref}:{yp}"]).decode("utf-8")
-                          yaml.safe_load(blob)
-                      except Exception as exc:
-                          errors.append(f"Invalid YAML syntax in {yp}: {exc}")
-              finally:
-                  if yaml_tmp is not None:
-                      yaml_tmp.cleanup()
-
-          # 8. JS syntax check for added/modified non-minified JS files
-          js_skip_dirs = {"node_modules", "dist", "build", "vendor"}
-          js_paths = [
-              p for st, _old_p, p in changes
-              if st != "D"
-              and p.lower().endswith((".js", ".mjs", ".cjs"))
-              and not p.lower().endswith(".min.js")
-              and not any(seg.lower() in js_skip_dirs for seg in p.split("/")[:-1])
-          ]
-          if js_paths:
-              node_bin = shutil.which("node")
-              if not node_bin:
-                  print(f"::warning::Node.js not found in PATH; skipping JS syntax check for {len(js_paths)} file(s).")
-              else:
-                  repo_root = os.path.realpath(os.getcwd())
-                  for jp in js_paths:
-                      full_path = os.path.realpath(os.path.join(repo_root, jp))
-                      try:
-                          in_repo = os.path.commonpath([repo_root, full_path]) == repo_root
-                      except ValueError:
-                          in_repo = False
-                      if not in_repo or not os.path.isfile(full_path):
-                          continue
-                      try:
-                          proc = subprocess.run(
-                              [node_bin, "--check", "--", full_path],
-                              capture_output=True,
-                              text=True,
-                              timeout=15,
-                              check=False,
-                          )
-                      except subprocess.TimeoutExpired:
-                          errors.append(f"JS syntax check timed out for {jp}")
-                          continue
-                      if proc.returncode != 0:
-                          err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
-                          detail = next(
-                              (ln for ln in err_lines if "SyntaxError" in ln),
-                              err_lines[0] if err_lines else f"exit code {proc.returncode}",
-                          )
-                          errors.append(f"Invalid JS syntax in {jp}: {detail}")
-
-          # 9. Root deploy.sh regular-file check (unconditionally required for all repositories)
-          deploy_entry = git_bytes(["ls-tree", head_ref, "--", "deploy.sh"]).decode("utf-8", "replace").strip()
-          if not deploy_entry.startswith(("100644 blob ", "100755 blob ")):
-              errors.append("Root deploy.sh must be tracked in Git as a regular file (mode 100644 or 100755).")
 
           def is_test_source(path):
-              lower = path.lower()
-              segs = lower.split("/")
+              norm = path.replace("\\", "/").lower()
+              segs = norm.split("/")
               if any(s in {"tests", "test", "__tests__"} for s in segs[:-1]):
                   return True
               base = segs[-1]
               return base.startswith("test_") or "_test." in base or ".test." in base or ".spec." in base
 
+
           def is_probe_script(path):
               base = posixpath.basename(path).lower()
               return "log-probe" in base or "log_probe" in base
+          # --- end module: scripts/gate/_rules_common.py ---
+          # --- module: scripts/gate/_probe_contract.py ---
+          """Shared log probe contract validation helpers for verify_log_probe.py and diff_guard.py."""
 
-          runtime_exts = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".go", ".rb")
+          import posixpath
+          import re
+          import subprocess
 
           # --- log probe contract helpers (keep in sync between test probe validator and diff-guard) ---
           PROBE_RUNTIME_BY_EXT = {
@@ -1315,6 +1064,310 @@ jobs:
                       return parts[0]
               return None
           # --- end log probe contract helpers ---
+          # --- end module: scripts/gate/_probe_contract.py ---
+          import datetime, http.client, importlib, json, os, posixpath, re, shutil, subprocess, sys, tempfile, urllib.error, urllib.request
+
+
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+          max_lines = int(os.environ.get("MAX_DIFF_LINES") or 0)
+          max_changed_files = int(os.environ.get("MAX_CHANGED_FILES") or 0)
+          protected = [p.strip() for p in os.environ.get("PROTECTED_PATHS", "").split(",") if p.strip()]
+          if ".github/workflows/" not in protected and ".github/workflows" not in protected:
+              protected.append(".github/workflows/")
+          labels = {l.strip() for l in os.environ.get("PR_LABELS", "").split(",") if l.strip()}
+
+          has_merge = subprocess.run(["git", "rev-parse", "--verify", "HEAD^2"], capture_output=True).returncode == 0
+          diff_range = ["HEAD^1", "HEAD^2"] if has_merge else [f"{base_sha}...{head_sha}"]
+          base_ref = "HEAD^1" if has_merge else base_sha
+          head_ref = "HEAD" if has_merge else head_sha
+
+          def git_bytes(args):
+              return subprocess.check_output(["git", "-c", "core.quotePath=false", *args])
+
+          lockfiles = {
+              "package-lock.json", "pnpm-lock.yaml", "yarn.lock",
+              "uv.lock", "Cargo.lock", "poetry.lock",
+          }
+
+          def is_excluded_from_diff_budget(path):
+              base = posixpath.basename(path)
+              return base in lockfiles or base.lower().endswith((".min.js", ".min.css"))
+
+          # 1. Parse NUL-terminated numstat cleanly (handles renames & special characters)
+          raw_numstat = git_bytes(["diff", "-z", "--numstat", *diff_range])
+          tokens = raw_numstat.split(b"\0")
+          if tokens and tokens[-1] == b"":
+              tokens = tokens[:-1]
+
+          total_lines = 0
+          idx = 0
+          while idx < len(tokens):
+              rec = tokens[idx].decode("utf-8", "surrogateescape")
+              idx += 1
+              if "\t" not in rec:
+                  continue
+              parts = rec.split("\t", 2)
+              if len(parts) < 3:
+                  continue
+              add_s, del_s, path_field = parts[0], parts[1], parts[2]
+              if path_field == "":
+                  # Rename/copy in -z --numstat emits empty 3rd column then old_path\0new_path\0
+                  if idx + 1 >= len(tokens):
+                      break
+                  _old_p = tokens[idx].decode("utf-8", "surrogateescape")
+                  new_p = tokens[idx + 1].decode("utf-8", "surrogateescape")
+                  idx += 2
+                  target_path = new_p
+              else:
+                  target_path = path_field
+
+              if is_excluded_from_diff_budget(target_path):
+                  continue
+              if add_s.isdigit():
+                  total_lines += int(add_s)
+              if del_s.isdigit():
+                  total_lines += int(del_s)
+
+          # 2. Parse NUL-terminated name-status cleanly
+          raw_ns = git_bytes(["diff", "-z", "--name-status", *diff_range])
+          ns_tokens = [t.decode("utf-8", "surrogateescape") for t in raw_ns.split(b"\0") if t]
+          changes = []  # list of (status_code, old_path_or_none, path)
+          i = 0
+          while i < len(ns_tokens):
+              st = ns_tokens[i]
+              i += 1
+              if st.startswith(("R", "C")):
+                  if i + 1 >= len(ns_tokens):
+                      break
+                  changes.append((st[0], ns_tokens[i], ns_tokens[i + 1]))
+                  i += 2
+              else:
+                  if i >= len(ns_tokens):
+                      break
+                  changes.append((st[0], None, ns_tokens[i]))
+                  i += 1
+
+          counted_files = sum(1 for _st, _old_p, new_p in changes if not is_excluded_from_diff_budget(new_p))
+          print(f"Changed files: {len(changes)} (counted: {counted_files}), non-lockfile changed lines: {total_lines}")
+          gh_out = os.environ.get("GITHUB_OUTPUT")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"has_diff={'true' if changes else 'false'}\n")
+
+          errors = []
+
+          if os.environ.get("LIGHT_MODE") != "true":
+              if max_lines > 0 and total_lines > max_lines:
+                  errors.append(f"PR diff ({total_lines} lines) exceeds max_diff_lines ({max_lines}). Split into smaller PRs.")
+              if max_changed_files > 0 and counted_files > max_changed_files:
+                  errors.append(f"PR diff ({counted_files} files) exceeds max_changed_files ({max_changed_files}). Split into smaller PRs.")
+
+          # 3. Protected paths (check both old and new paths)
+          if protected and "allow-protected-paths" not in labels:
+              hits = []
+              for _st, old_p, new_p in changes:
+                  for candidate in (old_p, new_p):
+                      if candidate and any(candidate == p or candidate.startswith(p.rstrip("/") + "/") for p in protected):
+                          hits.append(candidate)
+              if hits:
+                  errors.append(f"Protected paths modified without 'allow-protected-paths' label: {sorted(set(hits))}")
+
+          # 4. Path sanity check (reject quotes, backslashes, control chars, .., leading/trailing spaces)
+          bad_chars_re = re.compile(r'[\"\'\\\x00-\x1f\x7f]')
+          for st, _old_p, path in changes:
+              if st == "D":
+                  continue
+              segs = path.split("/")
+              if not path or path.startswith("/") or path.startswith(":") or path.endswith("/") or any(s in {"", ".", ".."} for s in segs):
+                  errors.append(f"Invalid path structure: {path!r}")
+                  continue
+              if bad_chars_re.search(path):
+                  errors.append(f"Forbidden characters (quotes/backslash/control) in path: {path!r}")
+              elif any(s != s.strip() for s in segs):
+                  errors.append(f"Leading or trailing whitespace in path segment: {path!r}")
+
+          # 5. Merged-tree collision checks (case-insensitive collision, sanitized shadow dir, compose duplication)
+          def list_tree(ref):
+              raw = git_bytes(["ls-tree", "-r", "-z", "--name-only", ref])
+              return [x.decode("utf-8", "surrogateescape") for x in raw.split(b"\0") if x]
+
+          base_tree = list_tree(base_ref)
+          head_tree = list_tree(head_ref)
+
+          def case_collisions(paths):
+              seen = {}
+              bad = set()
+              for p in paths:
+                  key = p.lower()
+                  if key in seen and seen[key] != p:
+                      bad.add(p)
+                  seen.setdefault(key, p)
+              return bad
+
+          new_case = case_collisions(head_tree) - case_collisions(base_tree)
+          if new_case:
+              errors.append(f"New case-insensitive path collision(s): {sorted(new_case)}")
+
+          def dir_prefixes(paths):
+              dirs = set()
+              for p in paths:
+                  parts = p.split("/")
+                  for k in range(1, len(parts)):
+                      dirs.add("/".join(parts[:k]))
+              return dirs
+
+          base_dirs = dir_prefixes(base_tree)
+          head_dirs = dir_prefixes(head_tree)
+          new_dir_case = case_collisions(head_dirs) - case_collisions(base_dirs)
+          if new_dir_case:
+              errors.append(f"New case-insensitive directory collision(s): {sorted(new_dir_case)}")
+          new_dirs = head_dirs - base_dirs
+          all_lower_dirs = {d.lower() for d in head_dirs}
+          for d in sorted(new_dirs):
+              sanitized = re.sub(r'[^a-z0-9._/-]', "", d.lower())
+              if sanitized != d.lower() and sanitized in all_lower_dirs:
+                  errors.append(f"Suspicious shadow directory {d!r} collides with existing directory {sanitized!r}")
+
+          def compose_pair_dirs(paths):
+              by_dir = {}
+              for p in paths:
+                  parent = posixpath.dirname(p)
+                  name = posixpath.basename(p)
+                  if name in {"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"}:
+                      by_dir.setdefault(parent, set()).add(name)
+              return {d for d, names in by_dir.items() if "compose.yaml" in names and bool(names & {"docker-compose.yml", "docker-compose.yaml", "compose.yml"})}
+
+          new_compose_dups = compose_pair_dirs(head_tree) - compose_pair_dirs(base_tree)
+          if new_compose_dups:
+              errors.append(f"Multiple compose filenames introduced in directory: {sorted(new_compose_dups)}")
+
+          # 6. Sensitive files & PR added-line secret scan
+          allow_secret = "allow-secret-false-positive" in labels
+          env_allowlist = {".env.example", ".env.sample", ".env.template"}
+          if not allow_secret:
+              for st, _old_p, path in changes:
+                  if st == "D":
+                      continue
+                  base_name = posixpath.basename(path)
+                  segs = path.split("/")
+                  if (
+                      base_name == ".env"
+                      or (base_name.startswith(".env.") and base_name not in env_allowlist)
+                      or base_name.endswith((".pem", ".key", ".p12", ".pfx", ".kdbx"))
+                      or base_name.startswith(("id_rsa", "id_ed25519"))
+                      or ".ssh" in segs
+                  ):
+                      errors.append(f"Sensitive credential/env file is forbidden in git: {path}")
+
+              scan_paths = [p for st, _old_p, p in changes if st != "D"]
+              if scan_paths:
+                  patch = subprocess.check_output(
+                      ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", *diff_range, "--", *scan_paths]
+                  ).decode("utf-8", "replace")
+                  placeholder_re = PLACEHOLDER_RE
+                  secret_rules = [
+                      ("private_key", SECRET_LITERAL_PATTERNS[0]),
+                      ("github_token", SECRET_LITERAL_PATTERNS[1]),
+                      ("api_sk_token", SECRET_LITERAL_PATTERNS[2]),
+                      ("bark_secret_url", SECRET_LITERAL_PATTERNS[3]),
+                  ]
+                  cur_file = ""
+                  cur_line = 0
+                  for line in patch.splitlines():
+                      if line.startswith("+++ b/"):
+                          cur_file = line[6:]
+                          continue
+                      if line.startswith("+++ "):
+                          cur_file = ""
+                          continue
+                      if line.startswith("@@ "):
+                          m = re.search(r"\+(\d+)", line)
+                          cur_line = int(m.group(1)) if m else 0
+                          continue
+                      if line.startswith("+") and not line.startswith("+++") and cur_file:
+                          content = line[1:]
+                          for rule_name, rule_re in secret_rules:
+                              for match in rule_re.finditer(content):
+                                  if not placeholder_re.search(match.group(0)):
+                                      errors.append(f"Secret pattern [{rule_name}] detected at {cur_file}:{cur_line}")
+                                      break
+                          cur_line += 1
+
+          # 7. YAML syntax check for added/modified YAML files
+          yaml_paths = [p for st, _old_p, p in changes if st != "D" and p.endswith((".yml", ".yaml"))]
+          if yaml_paths:
+              yaml_tmp = None
+              try:
+                  try:
+                      import yaml
+                  except ModuleNotFoundError:
+                      yaml_tmp = tempfile.TemporaryDirectory(prefix="diff-guard-pyyaml-")
+                      subprocess.run(
+                          [sys.executable, "-m", "pip", "install", "--quiet", "--target", yaml_tmp.name, "pyyaml"],
+                          check=True,
+                      )
+                      sys.path.insert(0, yaml_tmp.name)
+                      importlib.invalidate_caches()
+                      import yaml
+                  for yp in yaml_paths:
+                      try:
+                          blob = git_bytes(["show", f"{head_ref}:{yp}"]).decode("utf-8")
+                          yaml.safe_load(blob)
+                      except Exception as exc:
+                          errors.append(f"Invalid YAML syntax in {yp}: {exc}")
+              finally:
+                  if yaml_tmp is not None:
+                      yaml_tmp.cleanup()
+
+          # 8. JS syntax check for added/modified non-minified JS files
+          js_skip_dirs = {"node_modules", "dist", "build", "vendor"}
+          js_paths = [
+              p for st, _old_p, p in changes
+              if st != "D"
+              and p.lower().endswith((".js", ".mjs", ".cjs"))
+              and not p.lower().endswith(".min.js")
+              and not any(seg.lower() in js_skip_dirs for seg in p.split("/")[:-1])
+          ]
+          if js_paths:
+              node_bin = shutil.which("node")
+              if not node_bin:
+                  print(f"::warning::Node.js not found in PATH; skipping JS syntax check for {len(js_paths)} file(s).")
+              else:
+                  repo_root = os.path.realpath(os.getcwd())
+                  for jp in js_paths:
+                      full_path = os.path.realpath(os.path.join(repo_root, jp))
+                      try:
+                          in_repo = os.path.commonpath([repo_root, full_path]) == repo_root
+                      except ValueError:
+                          in_repo = False
+                      if not in_repo or not os.path.isfile(full_path):
+                          continue
+                      try:
+                          proc = subprocess.run(
+                              [node_bin, "--check", "--", full_path],
+                              capture_output=True,
+                              text=True,
+                              timeout=15,
+                              check=False,
+                          )
+                      except subprocess.TimeoutExpired:
+                          errors.append(f"JS syntax check timed out for {jp}")
+                          continue
+                      if proc.returncode != 0:
+                          err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+                          detail = next(
+                              (ln for ln in err_lines if "SyntaxError" in ln),
+                              err_lines[0] if err_lines else f"exit code {proc.returncode}",
+                          )
+                          errors.append(f"Invalid JS syntax in {jp}: {detail}")
+
+          # 9. Root deploy.sh regular-file check (unconditionally required for all repositories)
+          deploy_entry = git_bytes(["ls-tree", head_ref, "--", "deploy.sh"]).decode("utf-8", "replace").strip()
+          if not deploy_entry.startswith(("100644 blob ", "100755 blob ")):
+              errors.append("Root deploy.sh must be tracked in Git as a regular file (mode 100644 or 100755).")
+
+          runtime_exts = DIFF_GUARD_RUNTIME_EXTS
 
           # 10. Mandatory .log-contract.json check (config-only exemption requires zero runtime source files)
           if os.environ.get("LIGHT_MODE") != "true":
@@ -1460,10 +1513,8 @@ jobs:
               bh_patch = subprocess.check_output(
                   ["git", "-c", "core.quotePath=false", "--literal-pathspecs", "diff", "-U0", *diff_range, "--", *blackhole_paths]
               ).decode("utf-8", "replace")
-              deploy_log_re = re.compile(r">>\s*[^&\s]+\.log\b|>\s*[^&\s]+\.log\b")
-              sink_re = re.compile(
-                  r"\b(?:logging\.FileHandler|RotatingFileHandler|TimedRotatingFileHandler|winston\.transports\.File|pino\.destination)\b"
-              )
+              deploy_log_re = SHELL_LOG_REDIR_RE
+              sink_re = FILE_SINK_RE
               cur_file = ""
               cur_line = 0
               for line in bh_patch.splitlines():
@@ -1781,7 +1832,55 @@ jobs:
           """
 
           from __future__ import annotations
+          # --- module: scripts/gate/_rules_common.py ---
+          """Shared path classification, runtime extensions, and secret/log-sink patterns.
 
+          Intentional semantic distinction for `.sh` scripts (preserved for zero regression
+          across downstream repositories):
+          - DIFF_GUARD_RUNTIME_EXTS (same as BASE_RUNTIME_EXTS) intentionally EXCLUDES `.sh`
+            so pure config-only repositories containing helper shell scripts (besides deploy.sh/test.sh)
+            are not falsely flagged as having non-config runtime source files. diff_guard.py checks
+            root deploy.sh explicitly.
+          - STATIC_SCAN_RUNTIME_EXTS intentionally INCLUDES `.sh` so fast_log_rules.py continues
+            static scanning of shell scripts for log redirections and fake JSON probes.
+          """
+
+          import posixpath
+          import re
+
+          BASE_RUNTIME_EXTS = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".go", ".rb")
+          DIFF_GUARD_RUNTIME_EXTS = BASE_RUNTIME_EXTS
+          STATIC_SCAN_RUNTIME_EXTS = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".sh", ".go", ".rb")
+
+          SECRET_LITERAL_PATTERNS = (
+              re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
+              re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+              re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
+              re.compile(r"https?://(?:api\.day\.app|[^/\s]*bark[^/\s]*)/[A-Za-z0-9_-]{12,}"),
+          )
+          PLACEHOLDER_RE = re.compile(
+              r"(your[-_]|example|change[-_]?me|changeme|dummy|sample|fake|placeholder|xxxx|<[A-Za-z0-9_.-]+>)",
+              re.I,
+          )
+          FILE_SINK_RE = re.compile(
+              r"\b(?:logging\.FileHandler|RotatingFileHandler|TimedRotatingFileHandler|winston\.transports\.File|pino\.destination)\b"
+          )
+          SHELL_LOG_REDIR_RE = re.compile(r">>\s*[^&\s]+\.log\b|>\s*[^&\s]+\.log\b")
+
+
+          def is_test_source(path):
+              norm = path.replace("\\", "/").lower()
+              segs = norm.split("/")
+              if any(s in {"tests", "test", "__tests__"} for s in segs[:-1]):
+                  return True
+              base = segs[-1]
+              return base.startswith("test_") or "_test." in base or ".test." in base or ".spec." in base
+
+
+          def is_probe_script(path):
+              base = posixpath.basename(path).lower()
+              return "log-probe" in base or "log_probe" in base
+          # --- end module: scripts/gate/_rules_common.py ---
           import argparse
           import ast
           import json
@@ -1794,7 +1893,6 @@ jobs:
           from dataclasses import asdict, dataclass
           from typing import Any
 
-          RUNTIME_EXTS = (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".php", ".lua", ".sh", ".go", ".rb")
           CODE_SKIP_DIRS = {"node_modules", "dist", "build", "vendor", ".git", "__pycache__"}
           VALID_SCOPES = ("full", "logic")
 
@@ -1811,23 +1909,9 @@ jobs:
               re.I,
           )
           SAFE_WRAPPER_NAMES = {"bool", "len", "redact", "mask", "sanitize", "isinstance", "type", "sha256"}
-          SECRET_LITERAL_PATTERNS = (
-              re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"),
-              re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
-              re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
-              re.compile(r"https?://(?:api\.day\.app|[^/\s]*bark[^/\s]*)/[A-Za-z0-9_-]{12,}"),
-          )
-          PLACEHOLDER_RE = re.compile(
-              r"(your[-_]|example|change[-_]?me|changeme|dummy|sample|fake|placeholder|xxxx|<[A-Za-z0-9_.-]+>)",
-              re.I,
-          )
 
           CONSOLE_CALL_RE = re.compile(r"\bconsole\.(?:log|debug|info|warn|error)\s*\(")
           RUST_PRINT_RE = re.compile(r"\b(?:println|eprintln)!\s*\(")
-          FILE_SINK_RE = re.compile(
-              r"\b(?:logging\.FileHandler|RotatingFileHandler|TimedRotatingFileHandler|winston\.transports\.File|pino\.destination)\b"
-          )
-          SHELL_LOG_REDIR_RE = re.compile(r">>\s*[^&\s]+\.log\b|>\s*[^&\s]+\.log\b")
           FAKE_JSON_ECHO_RE = re.compile(r"""\b(?:echo|printf)\s+['"]?\s*\{[^}]*['"]ts['"]""")
           JS_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{([^}]*)\}", re.S)
 
@@ -1853,20 +1937,6 @@ jobs:
               if norm not in VALID_SCOPES:
                   raise ValueError(f"Invalid scope {scope!r}; expected one of: {', '.join(VALID_SCOPES)}")
               return norm
-
-
-          def is_test_source(path: str) -> bool:
-              norm = path.replace("\\", "/").lower()
-              segs = norm.split("/")
-              if any(s in {"tests", "test", "__tests__"} for s in segs[:-1]):
-                  return True
-              base = segs[-1]
-              return base.startswith("test_") or "_test." in base or ".test." in base or ".spec." in base
-
-
-          def is_probe_script(path: str) -> bool:
-              base = posixpath.basename(path).lower()
-              return "log-probe" in base or "log_probe" in base
 
 
           def is_workflow_or_action_file(path: str) -> bool:
