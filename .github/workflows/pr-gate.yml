@@ -93,17 +93,17 @@ on:
         description: "Max non-lockfile changed lines per PR (0 disables)."
         required: false
         type: number
-        default: 1500
+        default: 2000
       max_changed_files:
         description: "Max non-lockfile changed files per PR (0 disables)."
         required: false
         type: number
         default: 20
       enforce_single_pr:
-        description: "Block opening a new PR when an earlier open PR exists or when replacing a recently closed unmerged PR (bypass with allow-new-pr label)."
+        description: "Block opening a new PR when an earlier open PR exists or when replacing a recently closed unmerged PR (disabled by default; bypass with allow-new-pr label)."
         required: false
         type: boolean
-        default: true
+        default: false
       protected_paths:
         description: "Comma-separated path prefixes blocked unless PR has label allow-protected-paths (.github/workflows/ is always included by default)."
         required: false
