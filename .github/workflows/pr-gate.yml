@@ -1861,7 +1861,7 @@ jobs:
       - name: Validate OCR secrets
         id: ocr_secrets
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') }}
         env:
           HAS_URL: ${{ secrets.OCR_LLM_URL != '' }}
           HAS_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN != '' }}
@@ -1881,7 +1881,7 @@ jobs:
       - name: Write internal workflow review rule
         id: ocr_rule
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' }}
         env:
           CI_TEMPLATES_REPO: ${{ vars.CI_TEMPLATES_REPO || 'wmgylc/ci-templates' }}
           OCR_REVIEW_SCOPE: ${{ inputs.ocr_review_scope }}
@@ -1988,7 +1988,7 @@ jobs:
       - name: Write fast static log rules script
         id: fast_log_rules_script
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && ((steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success') || contains(github.event.pull_request.labels.*.name, 'skip-review')) }}
         run: |
           # <<< AUTO-GENERATED:BEGIN fast_log_rules >>>
           cat <<'FAST_LOG_RULES_EOF' > "$RUNNER_TEMP/fast_log_rules.py"
@@ -2806,7 +2806,7 @@ jobs:
       - name: Run deterministic static rules (open-code-review engine)
         id: static_rules_run
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.fast_log_rules_script.outcome == 'success' && ((inputs.ocr_engine == 'open-code-review' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success') || contains(github.event.pull_request.labels.*.name, 'skip-review')) }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -2824,7 +2824,7 @@ jobs:
       - name: Write fast direct review script
         id: fast_review_script
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
         run: |
           # <<< AUTO-GENERATED:BEGIN fast_review >>>
           cat <<'FAST_REVIEW_EOF' > "$RUNNER_TEMP/fast_review.py"
@@ -2918,6 +2918,7 @@ jobs:
           # --- end module: scripts/gate/_oidc_client.py ---
           import argparse
           import ast
+          import base64
           import concurrent.futures
           import fnmatch
           import http.client
@@ -2976,6 +2977,10 @@ jobs:
           NON_FOLLOWUP_PREFIXES = ("dockerfile", ".env", "compose.", "docker-compose.")
           STICKY_SUMMARY_MARKER = "<!-- fast-review-summary -->"
           CHECKPOINT_RE = re.compile(r"<!--\s*fast-review-checkpoint:([0-9a-f]{40})\s*-->")
+          UNRESOLVED_BLOCKERS_RE = re.compile(r"<!--\s*fast-review-unresolved-blockers:([A-Za-z0-9+/=]+)\s*-->")
+          MAX_UNRESOLVED_BLOCKERS = 50
+          MAX_UNRESOLVED_BLOCKERS_B64_CHARS = 24000
+          MAX_COMMENT_PAGES = 20
           SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
           VALID_POLICY_SCOPES = ("full", "logic")
 
@@ -3721,21 +3726,165 @@ jobs:
                   return json.loads(raw) if raw.strip() else {}
 
 
-          def _fetch_sticky_comment_and_checkpoint(repo: str, pr_number: str, token: str) -> tuple[int | None, str]:
-              api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-              url = f"{api_base}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
-              comments = _gh_api_request("GET", url, token)
-              if not isinstance(comments, list):
-                  return None, ""
-              for item in comments:
+          def _normalize_unresolved_blocker_for_storage(
+              item: dict[str, Any],
+              *,
+              max_title: int = 200,
+              max_msg: int = 300,
+              max_sug: int = 200,
+          ) -> dict[str, Any] | None:
+              path = str(item.get("file") or item.get("path") or "").strip().replace("\\", "/")
+              title = str(item.get("title") or "").strip()
+              if not path or not title:
+                  return None
+              sev = str(item.get("severity") or "high").strip().lower()
+              if sev not in SEVERITY_RANK:
+                  sev = "high"
+              return {
+                  "file": path,
+                  "line": _parse_positive_line(item.get("line")),
+                  "severity": sev,
+                  "category": str(item.get("category") or "bug").strip().lower(),
+                  "title": title[:max_title],
+                  "message": str(item.get("message") or item.get("detail") or "").strip()[:max_msg],
+                  "suggestion": str(item.get("suggestion") or "").strip()[:max_sug],
+              }
+
+
+          def _encode_unresolved_blockers(blockers: list[dict[str, Any]]) -> str:
+              """Encode unresolved blockers as compact base64 JSON guaranteed not to contain '-->'."""
+              ordered = sorted(
+                  blockers,
+                  key=lambda f: (
+                      -SEVERITY_RANK.get(str(f.get("severity", "")).lower(), 0),
+                      str(f.get("path") or f.get("file") or ""),
+                      _parse_positive_line(f.get("line")),
+                  ),
+              )[:MAX_UNRESOLVED_BLOCKERS]
+              compact: list[dict[str, Any]] = []
+              for item in ordered:
+                  norm = _normalize_unresolved_blocker_for_storage(item)
+                  if norm is not None:
+                      compact.append(norm)
+              if not compact:
+                  return ""
+              for max_msg, max_sug, limit in (
+                  (300, 200, len(compact)),
+                  (160, 120, len(compact)),
+                  (80, 60, len(compact)),
+                  (0, 0, len(compact)),
+                  (0, 0, min(25, len(compact))),
+              ):
+                  trimmed = [
+                      {
+                          "file": c["file"],
+                          "line": c["line"],
+                          "severity": c["severity"],
+                          "category": c["category"],
+                          "title": c["title"],
+                          "message": c["message"][:max_msg],
+                          "suggestion": c["suggestion"][:max_sug],
+                      }
+                      for c in compact[:limit]
+                  ]
+                  raw_json = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                  b64 = base64.b64encode(raw_json).decode("ascii")
+                  if len(b64) <= MAX_UNRESOLVED_BLOCKERS_B64_CHARS:
+                      return b64
+              raw_json = json.dumps(compact[:10], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+              return base64.b64encode(raw_json).decode("ascii")
+
+
+          def _decode_unresolved_blockers(body: str) -> list[dict[str, Any]]:
+              """Decode persisted unresolved blockers from a sticky PR comment body."""
+              m = UNRESOLVED_BLOCKERS_RE.search(body or "")
+              if not m:
+                  return []
+              try:
+                  raw_bytes = base64.b64decode(m.group(1).encode("ascii"), validate=True)
+                  data = json.loads(raw_bytes.decode("utf-8"))
+              except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                  return []
+              if not isinstance(data, list):
+                  return []
+              out: list[dict[str, Any]] = []
+              for item in data:
                   if not isinstance(item, dict):
                       continue
-                  body = str(item.get("body") or "")
-                  if STICKY_SUMMARY_MARKER in body:
-                      cid = item.get("id")
-                      m = CHECKPOINT_RE.search(body)
-                      return (int(cid) if isinstance(cid, int) else None), (m.group(1) if m else "")
-              return None, ""
+                  norm = _normalize_unresolved_blocker_for_storage(item)
+                  if norm is None:
+                      continue
+                  out.append({
+                      "path": norm["file"],
+                      "line": norm["line"],
+                      "severity": norm["severity"],
+                      "category": norm["category"],
+                      "title": norm["title"],
+                      "detail": norm["message"],
+                      "suggestion": norm["suggestion"],
+                      "carried_forward": True,
+                  })
+              return out
+
+
+          def _git_diff_name_status(repo_root: str, base_ref: str, head_ref: str) -> tuple[set[str], set[str]]:
+              """Return (modified_paths, deleted_paths) for base_ref...head_ref handling M/A/D/R/C."""
+              raw = subprocess.check_output(
+                  ["git", "-C", repo_root, "-c", "core.quotePath=false", "diff", "-z", "--name-status", f"{base_ref}...{head_ref}"],
+                  stderr=subprocess.DEVNULL,
+              )
+              tokens = [t.decode("utf-8", "surrogateescape") for t in raw.split(b"\0") if t]
+              modified: set[str] = set()
+              deleted: set[str] = set()
+              i = 0
+              while i < len(tokens):
+                  st = tokens[i]
+                  i += 1
+                  if st.startswith(("R", "C")):
+                      if i + 1 >= len(tokens):
+                          break
+                      old_p = tokens[i].replace("\\", "/")
+                      new_p = tokens[i + 1].replace("\\", "/")
+                      i += 2
+                      if st.startswith("R"):
+                          deleted.add(old_p)
+                      modified.add(new_p)
+                  else:
+                      if i >= len(tokens):
+                          break
+                      path = tokens[i].replace("\\", "/")
+                      i += 1
+                      if st.startswith("D"):
+                          deleted.add(path)
+                      else:
+                          modified.add(path)
+              return modified, deleted
+
+
+          def _fetch_sticky_comment_state(repo: str, pr_number: str, token: str) -> tuple[int | None, str, list[dict[str, Any]]]:
+              api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+              for page in range(1, MAX_COMMENT_PAGES + 1):
+                  url = f"{api_base}/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}"
+                  comments = _gh_api_request("GET", url, token)
+                  if not isinstance(comments, list) or not comments:
+                      break
+                  for item in comments:
+                      if not isinstance(item, dict):
+                          continue
+                      body = str(item.get("body") or "")
+                      if STICKY_SUMMARY_MARKER in body:
+                          cid = item.get("id")
+                          m = CHECKPOINT_RE.search(body)
+                          unresolved = _decode_unresolved_blockers(body)
+                          return (int(cid) if isinstance(cid, int) else None), (m.group(1) if m else ""), unresolved
+                  if len(comments) < 100:
+                      break
+              return None, "", []
+
+
+          def _fetch_sticky_comment_and_checkpoint(repo: str, pr_number: str, token: str) -> tuple[int | None, str]:
+              cid, ckpt, _unresolved = _fetch_sticky_comment_state(repo, pr_number, token)
+              return cid, ckpt
 
 
           def _resolve_commit_sha(repo_root: str, ref: str) -> str:
@@ -3780,12 +3929,22 @@ jobs:
               return out
 
 
-          def _render_sticky_summary(result: dict[str, Any], *, fail_sevs: set[str], checkpoint_sha: str) -> str:
+          def _render_sticky_summary(
+              result: dict[str, Any],
+              *,
+              fail_sevs: set[str],
+              checkpoint_sha: str,
+              unresolved_llm_blockers: list[dict[str, Any]] | None = None,
+          ) -> str:
               lines = [STICKY_SUMMARY_MARKER]
               if checkpoint_sha:
                   lines.append(f"<!-- fast-review-checkpoint:{checkpoint_sha} -->")
+              encoded_blockers = _encode_unresolved_blockers(unresolved_llm_blockers or [])
+              if encoded_blockers:
+                  lines.append(f"<!-- fast-review-unresolved-blockers:{encoded_blockers} -->")
               static_findings = result.get("static_findings") or []
               llm_findings = result.get("findings") or []
+              carried_count = sum(1 for f in llm_findings if f.get("carried_forward"))
               all_findings = static_findings + llm_findings
               blockers = [f for f in all_findings if str(f.get("severity", "")).lower() in fail_sevs]
               errors = result["errors"]
@@ -3804,8 +3963,9 @@ jobs:
               lines.append(
                   f"- **词元**：输入 {result['input_tokens']:,} / 输出 {result['output_tokens']:,} / 缓存命中 {result['cache_read_tokens']:,}"
               )
+              carried_note = f" / 结转 {carried_count} 条" if carried_count else ""
               lines.append(
-                  f"- **发现**：静态检查 {len(static_findings)} 条 / 模型审查 {len(llm_findings)} 条 / scope 过滤 {filtered_by_scope} 条 / 阻断 {len(blockers)} 条 / 错误 {len(errors)} 条"
+                  f"- **发现**：静态检查 {len(static_findings)} 条 / 模型审查 {len(llm_findings)} 条{carried_note} / scope 过滤 {filtered_by_scope} 条 / 阻断 {len(blockers)} 条 / 错误 {len(errors)} 条"
               )
               if errors:
                   lines.append("")
@@ -3841,6 +4001,7 @@ jobs:
               base_ref: str,
               head_ref: str,
               *,
+              static_base_ref: str | None = None,
               llm_url: str = "",
               auth_token: str = "",
               deploy_gateway_url: str = "",
@@ -3855,15 +4016,18 @@ jobs:
               review_scope: str = "full",
               policy_scope: str = "full",
               templates_repo: str = "",
+              prev_unresolved_blockers: list[dict[str, Any]] | None = None,
+              skip_llm: bool = False,
               dry_run: bool = False,
           ) -> dict[str, Any]:
               norm_policy_scope = _validate_policy_scope(policy_scope)
               t_start = time.monotonic()
 
               t_static = time.monotonic()
+              effective_static_base = static_base_ref or base_ref
               static_result = fast_log_rules.scan_repo(
                   repo_root,
-                  base_ref=base_ref,
+                  base_ref=effective_static_base,
                   head_ref=head_ref,
                   scope=norm_policy_scope,
                   templates_repo=templates_repo,
@@ -3872,11 +4036,32 @@ jobs:
 
               rules = _load_rules_file(rules_file)
               t_pack = time.monotonic()
-              diff_files = parse_git_diff(repo_root, base_ref, head_ref)
-              packed_files = [
-                  pack_file_context(repo_root, head_ref, df, extra_rules=_rules_for_path(rules, df.path))
-                  for df in diff_files
-              ]
+              diff_files: list[DiffFile] = []
+              packed_files: list[dict[str, Any]] = []
+              carried_forward_blockers: list[dict[str, Any]] = []
+              if not skip_llm:
+                  diff_files = parse_git_diff(repo_root, base_ref, head_ref)
+                  if review_scope == "incremental" and prev_unresolved_blockers:
+                      modified_paths, deleted_paths = _git_diff_name_status(repo_root, base_ref, head_ref)
+                      diff_by_path = {df.path: df for df in diff_files}
+                      for prev_b in prev_unresolved_blockers:
+                          b_path = str(prev_b.get("path") or prev_b.get("file") or "").strip().replace("\\", "/")
+                          if not b_path:
+                              continue
+                          if b_path in deleted_paths:
+                              continue
+                          if b_path in modified_paths:
+                              df_match = diff_by_path.get(b_path)
+                              if df_match is not None and not df_match.added_lines:
+                                  # Pure deletion clears carried-forward blockers for this file.
+                                  continue
+                              # File has added/changed lines: incremental LLM review replaces old blockers.
+                              continue
+                          carried_forward_blockers.append(dict(prev_b))
+                  packed_files = [
+                      pack_file_context(repo_root, head_ref, df, extra_rules=_rules_for_path(rules, df.path))
+                      for df in diff_files
+                  ]
               pack_ms = int(round((time.monotonic() - t_pack) * 1000))
 
               valid_paths = {df.path for df in diff_files}
@@ -3886,7 +4071,7 @@ jobs:
               errors: list[dict[str, str]] = []
               system_prompt = build_system_prompt(norm_policy_scope)
 
-              if not dry_run and packed_files:
+              if not dry_run and not skip_llm and packed_files:
                   eff_url = (llm_url or "").strip()
                   eff_token = (auth_token or "").strip()
                   eff_gw_url = (deploy_gateway_url or "").strip()
@@ -3946,6 +4131,8 @@ jobs:
                   static_findings=static_findings,
                   stats=dedup_stats,
               )
+              if carried_forward_blockers:
+                  cleaned_llm = carried_forward_blockers + cleaned_llm
               filtered_out_of_diff = sum(int(pf.get("filtered_out_of_diff") or 0) for pf in per_file)
               elapsed_ms = int(round((time.monotonic() - t_start) * 1000))
 
@@ -3955,11 +4142,14 @@ jobs:
                   "policy_scope": norm_policy_scope,
                   "model": model,
                   "base": base_ref,
+                  "static_base": effective_static_base,
                   "head": head_ref,
+                  "skip_llm": skip_llm,
                   "elapsed_ms": elapsed_ms,
                   "static_rule_ms": static_ms,
                   "pack_ms": pack_ms,
                   "files_reviewed": len(packed_files),
+                  "carried_forward_count": len(carried_forward_blockers),
                   "total_requests": sum(len(pf["calls"]) for pf in per_file),
                   "input_tokens": sum(pf["input_tokens"] for pf in per_file),
                   "output_tokens": sum(pf["output_tokens"] for pf in per_file),
@@ -4014,28 +4204,36 @@ jobs:
 
               sticky_id: int | None = None
               prev_ckpt = ""
-              if can_use_pr_api and (args.post_pr_comment or args.checkpoint_range.strip().lower() == "true"):
+              prev_unresolved: list[dict[str, Any]] = []
+              checkpoint_enabled = args.checkpoint_range.strip().lower() == "true"
+              if can_use_pr_api and (args.post_pr_comment or checkpoint_enabled):
                   try:
-                      sticky_id, prev_ckpt = _fetch_sticky_comment_and_checkpoint(gh_repo, pr_number, gh_token)
+                      sticky_id, prev_ckpt, prev_unresolved = _fetch_sticky_comment_state(gh_repo, pr_number, gh_token)
                   except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
                       print(f"::warning::Failed to read existing fast-review comment ({type(exc).__name__}): {exc}", file=sys.stderr)
 
               head_sha = _resolve_commit_sha(args.repo, args.head)
               effective_base = args.base
               review_scope = "full"
-              if (
-                  args.checkpoint_range.strip().lower() == "true"
-                  and prev_ckpt
-                  and prev_ckpt != head_sha
-                  and _is_git_ancestor(args.repo, prev_ckpt, args.head)
-              ):
-                  effective_base = prev_ckpt
-                  review_scope = "incremental"
+              skip_llm = False
+              if checkpoint_enabled and prev_ckpt and head_sha:
+                  if prev_ckpt == head_sha:
+                      if not prev_unresolved:
+                          # Same-SHA clean rerun: skip LLM, run only full static rules.
+                          skip_llm = True
+                      else:
+                          # Same-SHA rerun with unresolved blockers: allow full LLM re-review.
+                          effective_base = args.base
+                          review_scope = "full"
+                  elif _is_git_ancestor(args.repo, prev_ckpt, args.head):
+                      effective_base = prev_ckpt
+                      review_scope = "incremental"
 
               result = run_fast_review(
                   args.repo,
                   effective_base,
                   args.head,
+                  static_base_ref=args.base,
                   llm_url=args.llm_url,
                   auth_token=os.environ.get("OCR_LLM_AUTH_TOKEN", ""),
                   deploy_gateway_url=args.deploy_gateway_url,
@@ -4050,6 +4248,8 @@ jobs:
                   review_scope=review_scope,
                   policy_scope=args.scope,
                   templates_repo=args.templates_repo,
+                  prev_unresolved_blockers=prev_unresolved,
+                  skip_llm=skip_llm,
                   dry_run=args.dry_run,
               )
               rendered = json.dumps(result, ensure_ascii=False, indent=2)
@@ -4063,10 +4263,24 @@ jobs:
               all_findings = result["findings"] + result["static_findings"]
               blockers = [f for f in all_findings if str(f.get("severity", "")).lower() in fail_sevs] if fail_sevs else []
 
-              if can_use_pr_api and args.post_pr_comment:
-                  # Advance checkpoint only on clean pass so unfixed blockers or errored files are never skipped.
-                  next_ckpt = head_sha if (not blockers and not result["errors"] and head_sha) else prev_ckpt
-                  summary_body = _render_sticky_summary(result, fail_sevs=fail_sevs, checkpoint_sha=next_ckpt)
+              preserve_clean_sticky = skip_llm and not blockers and not result["errors"] and sticky_id is not None
+              if can_use_pr_api and args.post_pr_comment and not preserve_clean_sticky:
+                  # Keep (checkpoint_sha, unresolved_llm_blockers) atomic: if LLM review had runtime errors,
+                  # do not advance checkpoint_sha and preserve the previous unresolved snapshot.
+                  if result["errors"]:
+                      next_ckpt = prev_ckpt
+                      unresolved_llm_blockers = list(prev_unresolved)
+                  else:
+                      next_ckpt = head_sha or prev_ckpt
+                      unresolved_llm_blockers = [
+                          f for f in result["findings"] if str(f.get("severity", "")).lower() in fail_sevs
+                      ] if fail_sevs else []
+                  summary_body = _render_sticky_summary(
+                      result,
+                      fail_sevs=fail_sevs,
+                      checkpoint_sha=next_ckpt,
+                      unresolved_llm_blockers=unresolved_llm_blockers,
+                  )
                   try:
                       _upsert_sticky_comment(gh_repo, pr_number, gh_token, sticky_id, summary_body)
                   except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
@@ -4093,7 +4307,7 @@ jobs:
       - name: Run fast static rules and direct review
         id: fast_review_run
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' && steps.fast_review_script.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' && steps.fast_review_script.outcome == 'success' }}
         env:
           OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
           OCR_LLM_AUTH_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
@@ -4154,7 +4368,7 @@ jobs:
       - name: Resolve OCR auth for OpenCodeReview
         id: ocr_legacy_auth
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
         env:
           STATIC_OCR_URL: ${{ secrets.OCR_LLM_URL }}
           STATIC_OCR_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
@@ -4204,7 +4418,7 @@ jobs:
       - name: Run OpenCodeReview
         id: ocr_run
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.ocr_legacy_auth.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.ocr_legacy_auth.outcome == 'success' }}
         uses: alibaba/open-code-review@v1.14.15
         with:
           llm_url: ${{ env.RESOLVED_OCR_LLM_URL }}
@@ -4227,7 +4441,7 @@ jobs:
       - name: Enforce OCR severity gate
         id: ocr_gate
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.ocr_run.outcome == 'success' && inputs.ocr_fail_severities != '' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_run.outcome == 'success' && inputs.ocr_fail_severities != '' }}
         env:
           FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
         run: |
@@ -4308,11 +4522,111 @@ jobs:
           # <<< AUTO-GENERATED:END ocr_gate >>>
           PY
 
+      - name: Post skip-review audit notice and sticky PR comment
+        id: skip_review_notice
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-review') }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          STATIC_RULES_OUT: ${{ steps.static_rules_run.outcome }}
+          HAS_DIFF: ${{ steps.diff_guard.outputs.has_diff }}
+        run: |
+          echo "::notice::PR 带有 skip-review 标签：本次已跳过 AI 代码审查（test、diff_guard 与 fast_log_rules 静态安全检查仍已执行）。注意该标签具有粘性，后续推送提交仍会跳过 AI 审查，用完请及时移除。"
+          python3 - <<'SKIP_REVIEW_EOF'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+
+          MARKER = "<!-- fast-review-summary -->"
+          CKPT_RE = re.compile(r"<!--\s*fast-review-checkpoint:([0-9a-f]{40})\s*-->")
+          UNRES_RE = re.compile(r"<!--\s*fast-review-unresolved-blockers:([A-Za-z0-9+/=]+)\s*-->")
+
+          token = os.environ.get("GITHUB_TOKEN", "").strip()
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          pr_number = os.environ.get("PR_NUMBER", "").strip()
+          static_out = os.environ.get("STATIC_RULES_OUT", "").strip()
+          has_diff = os.environ.get("HAS_DIFF", "").strip()
+          if not (token and repo and pr_number):
+              raise SystemExit(0)
+
+          api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+
+          def gh_req(method, url, payload=None):
+              data = json.dumps(payload).encode("utf-8") if payload is not None else None
+              req = urllib.request.Request(
+                  url,
+                  data=data,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "User-Agent": "ci-templates-skip-review/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read().decode("utf-8", "replace")
+                  return json.loads(raw) if raw.strip() else {}
+
+          sticky_id = None
+          hidden_tags = []
+          try:
+              for page in range(1, 21):
+                  comments = gh_req("GET", f"{api_base}/repos/{repo}/issues/{pr_number}/comments?per_page=100&page={page}")
+                  if not isinstance(comments, list) or not comments:
+                      break
+                  for item in comments:
+                      if not isinstance(item, dict):
+                          continue
+                      body = str(item.get("body") or "")
+                      if MARKER in body:
+                          sticky_id = item.get("id") if isinstance(item.get("id"), int) else None
+                          m_ckpt = CKPT_RE.search(body)
+                          if m_ckpt:
+                              hidden_tags.append(f"<!-- fast-review-checkpoint:{m_ckpt.group(1)} -->")
+                          m_unres = UNRES_RE.search(body)
+                          if m_unres:
+                              hidden_tags.append(f"<!-- fast-review-unresolved-blockers:{m_unres.group(1)} -->")
+                          break
+                  if sticky_id is not None or len(comments) < 100:
+                      break
+          except Exception as exc:
+              print(f"::warning::Failed to read existing sticky PR comment for skip-review ({type(exc).__name__}): {exc}")
+
+          status_text = (
+              "静态检查未通过"
+              if static_out == "failure"
+              else ("已跳过 AI 审查（无代码 diff）" if has_diff != "true" else "已跳过 AI 审查（静态检查已执行）")
+          )
+          lines = [MARKER, *hidden_tags]
+          lines.extend([
+              f"### 快速代码审查：{status_text}",
+              "",
+              "- 本次 PR 带有 `skip-review` 标签，已跳过 AI 代码审查（LLM）。",
+              "- 基础测试（`test`）、差异门禁（`diff_guard`）及零 LLM 确定性静态检查（`fast_log_rules`）仍已执行。",
+              "- **提醒**：`skip-review` 标签具有粘性，对后续推送的提交持续生效，请在处理完成后及时移除。",
+          ])
+          comment_body = "\n".join(lines) + "\n"
+          try:
+              if sticky_id is not None:
+                  gh_req("PATCH", f"{api_base}/repos/{repo}/issues/comments/{sticky_id}", {"body": comment_body})
+              else:
+                  gh_req("POST", f"{api_base}/repos/{repo}/issues/{pr_number}/comments", {"body": comment_body})
+          except Exception as exc:
+              print(f"::warning::Failed to post skip-review sticky PR comment ({type(exc).__name__}): {exc}")
+          SKIP_REVIEW_EOF
+
       - name: Compute OCR gate summary
         id: ocr_summary
         if: ${{ !cancelled() }}
         env:
           OCR_ENGINE: ${{ inputs.ocr_engine }}
+          SKIP_REVIEW: ${{ contains(github.event.pull_request.labels.*.name, 'skip-review') }}
+          HAS_DIFF: ${{ steps.diff_guard.outputs.has_diff }}
           OCR_SECRETS_OUT: ${{ steps.ocr_secrets.outcome }}
           OCR_RULE_OUT: ${{ steps.ocr_rule.outcome }}
           FAST_RULES_SCRIPT_OUT: ${{ steps.fast_log_rules_script.outcome }}
@@ -4324,7 +4638,17 @@ jobs:
           OCR_GATE_OUT: ${{ steps.ocr_gate.outcome }}
           FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
         run: |
-          if [ "$OCR_ENGINE" = "open-code-review" ]; then
+          if [ "$SKIP_REVIEW" = "true" ]; then
+            if [ "$HAS_DIFF" != "true" ]; then
+              echo "result=skipped" >> "$GITHUB_OUTPUT"
+            elif [ "$FAST_RULES_SCRIPT_OUT" = "success" ] && [ "$STATIC_RULES_OUT" = "success" ]; then
+              echo "result=success" >> "$GITHUB_OUTPUT"
+            elif [ "$FAST_RULES_SCRIPT_OUT" = "failure" ] || [ "$STATIC_RULES_OUT" = "failure" ]; then
+              echo "result=failure" >> "$GITHUB_OUTPUT"
+            else
+              echo "result=skipped" >> "$GITHUB_OUTPUT"
+            fi
+          elif [ "$OCR_ENGINE" = "open-code-review" ]; then
             if [ "$OCR_SECRETS_OUT" = "success" ] && [ "$OCR_RULE_OUT" = "success" ] && [ "$FAST_RULES_SCRIPT_OUT" = "success" ] && [ "$STATIC_RULES_OUT" = "success" ] && [ "$OCR_LEGACY_AUTH_OUT" = "success" ] && [ "$OCR_RUN_OUT" = "success" ] && { [ -z "$FAIL_SEVS" ] || [ "$OCR_GATE_OUT" = "success" ]; }; then
               echo "result=success" >> "$GITHUB_OUTPUT"
             elif [ "$OCR_SECRETS_OUT" = "failure" ] || [ "$OCR_RULE_OUT" = "failure" ] || [ "$FAST_RULES_SCRIPT_OUT" = "failure" ] || [ "$STATIC_RULES_OUT" = "failure" ] || [ "$OCR_LEGACY_AUTH_OUT" = "failure" ] || [ "$OCR_RUN_OUT" = "failure" ] || [ "$OCR_GATE_OUT" = "failure" ]; then
