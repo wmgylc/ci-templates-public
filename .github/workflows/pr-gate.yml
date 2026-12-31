@@ -138,7 +138,12 @@ on:
         description: "LLM model passed to Open Code Review."
         required: false
         type: string
-        default: "deepseek/deepseek-v4.1-flash"
+        default: "commandcode/deepseek/deepseek-v4.1-flash"
+      ocr_critic_model:
+        description: "Secondary critic LLM model for adversarial verification of blocking findings (empty or 'off' disables)."
+        required: false
+        type: string
+        default: "commandcode/zai-org/GLM-5.3"
       ocr_language:
         description: "Review comment language."
         required: false
@@ -1920,13 +1925,14 @@ jobs:
               )
           )
           general_rule = (
-              "当发现安全、鉴权、竞态或状态同步类问题时，请在同一轮内横向排查当前 PR 中所有同类点位并一次性完整报出，"
-              "不要跨轮零散报出；不要将纯文案、命名或样式偏好标为 `high` 或 `critical`。"
+              "仅报告当前真实执行路径下会必然或高概率引发崩溃/报错、数据错误或丢失、逻辑与意图明显相反或真实可利用安全漏洞的确定性缺陷；"
+              "严禁为假设性极端场景做防御性脑补，严禁将架构拆分、抽接口、多余重试/缓存/锁/重复校验等过度设计或文案/命名偏好标为 `high` 或 `critical`；"
+              "修复建议须遵循最小改动原则，无确定性缺陷时保持静默。若确有同类确定性缺陷，请在同一轮内一并报出。"
               if review_scope == "full"
               else (
-                  "当前为 logic 审查范围：仅审查功能逻辑 Bug、状态一致性、竞态与明显性能问题，"
-                  "不要报告安全审查类建议；发现同类逻辑问题时在同一轮内一并报出。"
-                  "不要将纯文案、命名或样式偏好标为 `high` 或 `critical`。"
+                  "当前为 logic 审查范围：仅报告当前真实执行路径下会必然或高概率引发崩溃/报错、数据错误或丢失或逻辑与意图明显相反的确定性缺陷与明显性能问题，"
+                  "不要报告安全审查类建议；严禁为假设性极端场景做防御性脑补，严禁将过度设计或文案/命名偏好标为 `high` 或 `critical`；"
+                  "修复建议须遵循最小改动原则，无确定性缺陷时保持静默。"
               )
           )
           css_rule = (
@@ -2962,6 +2968,9 @@ jobs:
           IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b")
           ENV_STOPWORDS = {"TRUE", "FALSE", "NONE", "NULL", "HTTP", "HTTPS", "JSON", "YAML", "UTF8", "PATH", "HOME", "TERM", "USER"}
 
+          DEFAULT_MODEL = "commandcode/deepseek/deepseek-v4.1-flash"
+          DEFAULT_CRITIC_MODEL = "commandcode/zai-org/GLM-5.3"
+          CRITIC_DISABLED_VALUES = {"", "none", "off", "false", "disabled"}
           DEFAULT_MAX_CONTEXT_CHARS = 8000
           DEFAULT_MAX_FOLLOWUP_CHARS = 12000
           DEFAULT_CONCURRENCY = 8
@@ -3328,6 +3337,7 @@ jobs:
                       "2. 明显性能或稳定性问题；\n"
                       "3. 本次为 `logic` 模式：不要报告通用安全策略类问题（`security` 分类），基础日志契约与外部 Action SHA 固定均由前置静态检查负责。"
                   )
+                  redline_clause = "在当前真实执行路径下会必然或高概率引发崩溃/报错、数据错误或丢失、或逻辑与意图明显相反"
                   categories = "bug|performance|maintainability"
               else:
                   focus_block = (
@@ -3335,12 +3345,19 @@ jobs:
                       "2. 严重 Bug：空值/嵌套字段读取错误、状态回滚不一致、原子操作缺失、并发竞态、进程管理错误、错误兜底值；\n"
                       "3. 明显性能或稳定性问题。"
                   )
+                  redline_clause = "在当前真实执行路径下会必然或高概率引发崩溃/报错、数据错误或丢失、逻辑与意图明显相反、或真实可利用的安全漏洞"
                   categories = "security|bug|performance|maintainability"
 
               return (
                   "你是一名资深代码审查专家。以下已为你预打包了目标文件的 diff、完整函数/配置上下文和跨文件引用（无需调用任何工具）。\n"
                   "请严格专注以下高价值问题：\n"
                   f"{focus_block}\n\n"
+                  "高危/严重（`critical` / `high`）红线与反过度设计原则：\n"
+                  f"- 只有{redline_clause}的确定性缺陷，才允许标为 `critical` 或 `high`；\n"
+                  "- 严禁报告仅依赖假设性极端场景（如当前系统不存在的超高并发、极端硬件故障、未来假想需求、内部可信调用方的恶意入参）的防御性脑补问题；\n"
+                  "- 严禁将架构拆分、抽接口、套设计模式、加多余重试/缓存/锁/重复校验等过度设计或代码洁癖建议标为 `critical`/`high`（如无真实 bug 不要报告）；\n"
+                  "- 宁缺毋滥：如果本次改动没有确定性缺陷，直接返回 `{\"findings\":[],\"need_files\":[]}` 是最佳结果，严禁为了显得有产出而硬凑问题；\n"
+                  "- 最小改动原则：每条 `suggestion` 必须以最小改动修掉当前缺陷为目标，禁止借修 bug 之名要求重构周边架构。\n\n"
                   "要求：\n"
                   "- 「#### Git Diff」是本次唯一需要审查和报告问题的变更范围；\n"
                   "- 「#### 变更所在完整函数/上下文」与「#### 跨文件引用」仅用于理解调用关系与逻辑上下文，严禁报告与本次改动无关的存量代码问题，更不得对未修改的存量逻辑给出 critical/high；\n"
@@ -3354,7 +3371,63 @@ jobs:
               )
 
 
+          def build_critic_system_prompt(policy_scope: str = "full") -> str:
+              scope = _validate_policy_scope(policy_scope)
+              security_clause = (
+                  "或真实可利用的安全漏洞"
+                  if scope == "full"
+                  else "（当前为 `logic` 模式，通用安全策略类条目不应阻断）"
+              )
+              return (
+                  "你是一名专门帮开发者拦截误报与过度设计的严格技术裁判。\n"
+                  "你的任务是从反方立场，对主审查模型提出的准备阻断合并的候选高危/严重问题逐条核验打假。\n"
+                  "请默认持怀疑态度，结合提供的 Git Diff、完整函数/配置上下文与跨文件引用，逐条检查：\n"
+                  "1. 是否误读上下文：上层调用、默认值、前置条件、校验逻辑或运行环境是否其实已经处理；\n"
+                  "2. 是否属于过度设计或假设性脑补：是否要求加多余抽象/抽接口/锁/缓存/重试/重复校验，或依赖当前代码不存在的极端场景（如假想超高并发、极端硬件故障、内部可信调用方恶意入参）；\n"
+                  "3. 在当前真实代码路径下是否存在清晰、可走通的出错路径；\n"
+                  f"4. 实际后果是否被夸大：是否仅为代码优化、风格偏好或预防性建议，远未达到崩溃/报错、数据损坏或丢失、逻辑错误{security_clause}的阻断标准。\n\n"
+                  "裁决动作定义（每条必须给出且仅给出其一）：\n"
+                  "- `keep`：确认为当前真实执行路径下的高危/严重确定性缺陷，维持阻断；\n"
+                  "- `downgrade`：有一定参考价值或轻微隐患，但未达到阻断合并标准（如预防性加固或非致命边界问题），降级为普通提示；\n"
+                  "- `drop`：明显误报、误读上下文、假设性极端场景脑补、与本次改动无关或纯过度设计，直接撤销。\n\n"
+                  "输出要求：\n"
+                  "- 必须覆盖输入中给出的每一个整数 `id`，不得遗漏；\n"
+                  "- 只输出严格 JSON 对象，不要 markdown 代码块或额外说明文字，格式如下：\n"
+                  '{"verdicts":[{"id":0,"action":"keep|downgrade|drop","reason":"一句话复核理由"}]}'
+              )
+
+
           SYSTEM_PROMPT = build_system_prompt("full")
+
+
+          def _normalize_critic_model(critic_model: str | None) -> str:
+              raw = (critic_model or "").strip()
+              if raw.lower() in CRITIC_DISABLED_VALUES:
+                  return ""
+              return raw
+
+
+          def _normalize_fail_severities(
+              fail_severities: set[str] | list[str] | tuple[str, ...] | str | None,
+          ) -> set[str]:
+              if fail_severities is None:
+                  return set()
+              if isinstance(fail_severities, str):
+                  items = fail_severities.split(",")
+              else:
+                  items = list(fail_severities)
+              return {str(s).strip().lower() for s in items if str(s).strip()}
+
+
+          def _downgrade_severity(fail_sevs: set[str]) -> str:
+              for sev in ("medium", "low"):
+                  if sev not in fail_sevs:
+                      return sev
+              return "low"
+
+
+          def _warn_stderr(message: str) -> None:
+              sys.stderr.write(f"::warning::{message}\n")
 
 
           def _extract_json_object(text: str) -> dict[str, Any]:
@@ -3584,6 +3657,76 @@ jobs:
                   "calls": calls,
                   "findings": final_findings,
                   "filtered_out_of_diff": filtered_out_of_diff,
+              }
+
+
+          def _critic_review_one_file(
+              packed: dict[str, Any],
+              candidates: list[tuple[int, dict[str, Any]]],
+              *,
+              llm_url: str,
+              auth_token: str,
+              model: str,
+              max_tokens: int,
+              reasoning_effort: str,
+              timeout_seconds: int,
+              system_prompt: str,
+              token_refresher: Callable[[], str] | None = None,
+          ) -> dict[str, Any]:
+              candidates_payload = [
+                  {
+                      "id": local_id,
+                      "line": finding["line"],
+                      "severity": finding["severity"],
+                      "category": finding["category"],
+                      "title": finding["title"],
+                      "detail": finding["detail"],
+                      "suggestion": finding["suggestion"],
+                  }
+                  for local_id, (_gidx, finding) in enumerate(candidates)
+              ]
+              user_prompt = (
+                  f"{packed['prompt']}\n\n"
+                  "#### 待核验的候选阻断项（JSON）\n"
+                  f"{json.dumps(candidates_payload, ensure_ascii=False, indent=2)}\n\n"
+                  "请从反方立场逐条核验以上候选阻断项，仅输出严格 JSON 对象。"
+              )
+              messages = [
+                  {"role": "system", "content": system_prompt},
+                  {"role": "user", "content": user_prompt},
+              ]
+              cur_token = auth_token
+              try:
+                  resp = _stream_chat_completion(
+                      llm_url,
+                      cur_token,
+                      model,
+                      messages,
+                      max_tokens=max_tokens,
+                      reasoning_effort=reasoning_effort,
+                      timeout_seconds=timeout_seconds,
+                  )
+              except urllib.error.HTTPError as exc:
+                  if exc.code == 401 and token_refresher is not None:
+                      new_tok = token_refresher()
+                      if not new_tok:
+                          raise
+                      cur_token = new_tok
+                      resp = _stream_chat_completion(
+                          llm_url,
+                          cur_token,
+                          model,
+                          messages,
+                          max_tokens=max_tokens,
+                          reasoning_effort=reasoning_effort,
+                          timeout_seconds=timeout_seconds,
+                      )
+                  else:
+                      raise
+              return {
+                  "path": packed["path"],
+                  "candidates": candidates,
+                  "resp": resp,
               }
 
 
@@ -3967,6 +4110,17 @@ jobs:
               lines.append(
                   f"- **发现**：静态检查 {len(static_findings)} 条 / 模型审查 {len(llm_findings)} 条{carried_note} / scope 过滤 {filtered_by_scope} 条 / 阻断 {len(blockers)} 条 / 错误 {len(errors)} 条"
               )
+              critic_checked = int(result.get("critic_checked") or 0)
+              if critic_checked > 0:
+                  critic_model_name = result.get("critic_model") or DEFAULT_CRITIC_MODEL
+                  critic_kept = int(result.get("critic_kept") or 0)
+                  critic_downgraded = int(result.get("critic_downgraded") or 0)
+                  critic_dropped = int(result.get("critic_dropped") or 0)
+                  critic_errs = result.get("critic_errors") or []
+                  err_note = f" / 异常回退 {len(critic_errs)}" if critic_errs else ""
+                  lines.append(
+                      f"- **反方复核**：模型 `{critic_model_name}`，核验 {critic_checked} 条 / 维持 {critic_kept} / 降级 {critic_downgraded} / 撤销 {critic_dropped}{err_note}"
+                  )
               if errors:
                   lines.append("")
                   lines.append("#### 审查错误")
@@ -4006,7 +4160,9 @@ jobs:
               auth_token: str = "",
               deploy_gateway_url: str = "",
               oidc_audience: str = DEFAULT_OIDC_AUDIENCE,
-              model: str = "deepseek/deepseek-v4.1-flash",
+              model: str = DEFAULT_MODEL,
+              critic_model: str = DEFAULT_CRITIC_MODEL,
+              fail_severities: set[str] | list[str] | tuple[str, ...] | None = None,
               concurrency: int = DEFAULT_CONCURRENCY,
               max_tokens: int = DEFAULT_MAX_TOKENS,
               reasoning_effort: str = "low",
@@ -4070,13 +4226,15 @@ jobs:
               llm_findings: list[dict[str, Any]] = []
               errors: list[dict[str, str]] = []
               system_prompt = build_system_prompt(norm_policy_scope)
+              eff_url = ""
+              eff_token = ""
+              token_refresher: Callable[[], str] | None = None
 
               if not dry_run and not skip_llm and packed_files:
                   eff_url = (llm_url or "").strip()
                   eff_token = (auth_token or "").strip()
                   eff_gw_url = (deploy_gateway_url or "").strip()
                   eff_aud = (oidc_audience or DEFAULT_OIDC_AUDIENCE).strip()
-                  token_refresher: Callable[[], str] | None = None
                   if not (eff_url and eff_token):
                       if eff_gw_url and has_github_oidc_env():
                           ocr_base = derive_gateway_endpoint(eff_gw_url, "/ocr/v1")
@@ -4131,6 +4289,120 @@ jobs:
                   static_findings=static_findings,
                   stats=dedup_stats,
               )
+
+              eff_critic_model = _normalize_critic_model(critic_model)
+              norm_fail_sevs = _normalize_fail_severities(fail_severities)
+              critic_checked = 0
+              critic_kept = 0
+              critic_downgraded = 0
+              critic_dropped = 0
+              critic_elapsed_ms = 0
+              critic_requests = 0
+              critic_in_tokens = 0
+              critic_out_tokens = 0
+              critic_cache_tokens = 0
+              critic_errors: list[dict[str, str]] = []
+
+              if not dry_run and not skip_llm and eff_critic_model and norm_fail_sevs and cleaned_llm:
+                  packed_by_path = {pf["path"]: pf for pf in packed_files}
+                  candidates_by_path: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+                  for idx, finding in enumerate(cleaned_llm):
+                      if str(finding.get("severity", "")).lower() in norm_fail_sevs and finding["path"] in packed_by_path:
+                          candidates_by_path.setdefault(finding["path"], []).append((idx, finding))
+
+                  if candidates_by_path:
+                      critic_checked = sum(len(items) for items in candidates_by_path.values())
+                      t_critic = time.monotonic()
+                      critic_system_prompt = build_critic_system_prompt(norm_policy_scope)
+                      downgrade_target = _downgrade_severity(norm_fail_sevs)
+                      drop_indices: set[int] = set()
+                      downgraded_by_idx: dict[int, dict[str, Any]] = {}
+
+                      with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(concurrency, len(candidates_by_path)))) as pool:
+                          critic_futs = {
+                              pool.submit(
+                                  _critic_review_one_file,
+                                  packed_by_path[path],
+                                  file_candidates,
+                                  llm_url=eff_url,
+                                  auth_token=eff_token,
+                                  model=eff_critic_model,
+                                  max_tokens=max_tokens,
+                                  reasoning_effort=reasoning_effort,
+                                  timeout_seconds=timeout_seconds,
+                                  system_prompt=critic_system_prompt,
+                                  token_refresher=token_refresher,
+                              ): (path, file_candidates)
+                              for path, file_candidates in candidates_by_path.items()
+                          }
+                          for fut in concurrent.futures.as_completed(critic_futs):
+                              path, file_candidates = critic_futs[fut]
+                              try:
+                                  cres = fut.result()
+                              except (urllib.error.URLError, urllib.error.HTTPError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
+                                  err_msg = f"{type(exc).__name__}: {exc}"
+                                  critic_errors.append({"path": path, "error": err_msg})
+                                  _warn_stderr(f"Critic review failed for {path} ({err_msg}); keeping original blocking findings.")
+                                  critic_kept += len(file_candidates)
+                                  continue
+
+                              resp = cres["resp"]
+                              u = resp.get("usage") or {}
+                              critic_requests += 1
+                              critic_in_tokens += int(u.get("prompt_tokens") or 0)
+                              critic_out_tokens += int(u.get("completion_tokens") or 0)
+                              critic_cache_tokens += int(u.get("cache_read_tokens") or 0)
+
+                              parsed = _extract_json_object(resp.get("content") or "")
+                              raw_verdicts = parsed.get("verdicts")
+                              if parsed.get("parse_error") or not isinstance(raw_verdicts, list):
+                                  err_msg = "Invalid critic JSON response (missing verdicts list)"
+                                  critic_errors.append({"path": path, "error": err_msg})
+                                  _warn_stderr(f"Critic review for {path}: {err_msg}; keeping original blocking findings.")
+                                  critic_kept += len(file_candidates)
+                                  continue
+
+                              verdicts_by_id: dict[int, tuple[str, str]] = {}
+                              for item in raw_verdicts:
+                                  if not isinstance(item, dict):
+                                      continue
+                                  vid = item.get("id")
+                                  if isinstance(vid, bool) or not isinstance(vid, int):
+                                      continue
+                                  action = str(item.get("action") or "").strip().lower()
+                                  if action not in {"keep", "downgrade", "drop"}:
+                                      continue
+                                  reason = str(item.get("reason") or "").strip()
+                                  verdicts_by_id[vid] = (action, reason)
+
+                              for local_id, (gidx, finding) in enumerate(file_candidates):
+                                  if local_id not in verdicts_by_id:
+                                      err_msg = f"Missing or invalid critic verdict for candidate id={local_id}"
+                                      critic_errors.append({"path": path, "error": err_msg})
+                                      _warn_stderr(f"Critic review for {path}: {err_msg}; keeping original finding.")
+                                      critic_kept += 1
+                                      continue
+                                  action, reason = verdicts_by_id[local_id]
+                                  if action == "keep":
+                                      critic_kept += 1
+                                  elif action == "downgrade":
+                                      updated = dict(finding)
+                                      updated["severity"] = downgrade_target
+                                      note = f"（反方复核降级：{reason}）" if reason else "（反方复核降级）"
+                                      updated["detail"] = f"{updated['detail']}{note}" if updated.get("detail") else note
+                                      downgraded_by_idx[gidx] = updated
+                                      critic_downgraded += 1
+                                  elif action == "drop":
+                                      drop_indices.add(gidx)
+                                      critic_dropped += 1
+
+                      critic_elapsed_ms = int(round((time.monotonic() - t_critic) * 1000))
+                      cleaned_llm = [
+                          downgraded_by_idx.get(idx, finding)
+                          for idx, finding in enumerate(cleaned_llm)
+                          if idx not in drop_indices
+                      ]
+
               if carried_forward_blockers:
                   cleaned_llm = carried_forward_blockers + cleaned_llm
               filtered_out_of_diff = sum(int(pf.get("filtered_out_of_diff") or 0) for pf in per_file)
@@ -4141,6 +4413,13 @@ jobs:
                   "review_scope": review_scope,
                   "policy_scope": norm_policy_scope,
                   "model": model,
+                  "critic_model": eff_critic_model,
+                  "critic_checked": critic_checked,
+                  "critic_kept": critic_kept,
+                  "critic_downgraded": critic_downgraded,
+                  "critic_dropped": critic_dropped,
+                  "critic_elapsed_ms": critic_elapsed_ms,
+                  "critic_errors": critic_errors,
                   "base": base_ref,
                   "static_base": effective_static_base,
                   "head": head_ref,
@@ -4150,10 +4429,10 @@ jobs:
                   "pack_ms": pack_ms,
                   "files_reviewed": len(packed_files),
                   "carried_forward_count": len(carried_forward_blockers),
-                  "total_requests": sum(len(pf["calls"]) for pf in per_file),
-                  "input_tokens": sum(pf["input_tokens"] for pf in per_file),
-                  "output_tokens": sum(pf["output_tokens"] for pf in per_file),
-                  "cache_read_tokens": sum(pf["cache_read_tokens"] for pf in per_file),
+                  "total_requests": sum(len(pf["calls"]) for pf in per_file) + critic_requests,
+                  "input_tokens": sum(pf["input_tokens"] for pf in per_file) + critic_in_tokens,
+                  "output_tokens": sum(pf["output_tokens"] for pf in per_file) + critic_out_tokens,
+                  "cache_read_tokens": sum(pf["cache_read_tokens"] for pf in per_file) + critic_cache_tokens,
                   "filtered_out_of_diff": filtered_out_of_diff,
                   "filtered_by_scope": dedup_stats.get("filtered_by_scope", 0),
                   "deduped_with_static": dedup_stats.get("deduped_with_static", 0),
@@ -4181,7 +4460,8 @@ jobs:
               parser.add_argument("--llm-url", default=os.environ.get("OCR_LLM_URL", ""))
               parser.add_argument("--deploy-gateway-url", default=os.environ.get("DEPLOY_GATEWAY_URL", ""))
               parser.add_argument("--oidc-audience", default=os.environ.get("OIDC_AUDIENCE", DEFAULT_OIDC_AUDIENCE))
-              parser.add_argument("--model", default="deepseek/deepseek-v4.1-flash")
+              parser.add_argument("--model", default=DEFAULT_MODEL)
+              parser.add_argument("--critic-model", default=os.environ.get("OCR_CRITIC_MODEL", DEFAULT_CRITIC_MODEL))
               parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
               parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
               parser.add_argument("--reasoning-effort", default="low")
@@ -4229,6 +4509,7 @@ jobs:
                       effective_base = prev_ckpt
                       review_scope = "incremental"
 
+              fail_sevs = _normalize_fail_severities(args.fail_severities)
               result = run_fast_review(
                   args.repo,
                   effective_base,
@@ -4239,6 +4520,8 @@ jobs:
                   deploy_gateway_url=args.deploy_gateway_url,
                   oidc_audience=args.oidc_audience,
                   model=args.model,
+                  critic_model=args.critic_model,
+                  fail_severities=fail_sevs,
                   concurrency=args.concurrency,
                   max_tokens=args.max_tokens,
                   reasoning_effort=args.reasoning_effort,
@@ -4258,8 +4541,6 @@ jobs:
                       fh.write(rendered + "\n")
               else:
                   print(rendered)
-
-              fail_sevs = {s.strip().lower() for s in args.fail_severities.split(",") if s.strip()}
               all_findings = result["findings"] + result["static_findings"]
               blockers = [f for f in all_findings if str(f.get("severity", "")).lower() in fail_sevs] if fail_sevs else []
 
@@ -4318,7 +4599,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          OCR_MODEL: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash') && 'deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
+          OCR_MODEL: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash' || inputs.ocr_model == 'deepseek/deepseek-v4.1-flash') && 'commandcode/deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
+          OCR_CRITIC_MODEL: ${{ inputs.ocr_critic_model }}
           OCR_CONCURRENCY: ${{ inputs.ocr_review_concurrency }}
           OCR_REASONING_EFFORT: ${{ inputs.ocr_reasoning_effort }}
           OCR_EXTRA_BODY: ${{ inputs.ocr_extra_body }}
@@ -4338,6 +4620,7 @@ jobs:
             --base "$BASE_SHA" \
             --head "$HEAD_SHA" \
             --model "$OCR_MODEL" \
+            --critic-model "$OCR_CRITIC_MODEL" \
             --concurrency "$OCR_CONCURRENCY" \
             --max-tokens "$MAX_TOKENS" \
             --reasoning-effort "$OCR_REASONING_EFFORT" \
@@ -4423,7 +4706,7 @@ jobs:
         with:
           llm_url: ${{ env.RESOLVED_OCR_LLM_URL }}
           llm_auth_token: ${{ env.RESOLVED_OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash') && 'deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
+          llm_model: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash' || inputs.ocr_model == 'deepseek/deepseek-v4.1-flash') && 'commandcode/deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
           llm_use_anthropic: "false"
           llm_timeout: ${{ inputs.ocr_llm_timeout }}
           llm_extra_body: ${{ inputs.ocr_extra_body }}
