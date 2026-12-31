@@ -1863,10 +1863,416 @@ jobs:
           # <<< AUTO-GENERATED:END diff_guard >>>
           PY
 
+      - name: Check OCR quota status via gateway
+        id: ocr_quota_check
+        continue-on-error: true
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') }}
+        env:
+          DEPLOY_GATEWAY_URL: ${{ inputs.deploy_gateway_url || vars.DEPLOY_GATEWAY_URL || secrets.DEPLOY_GATEWAY_URL }}
+          OIDC_AUDIENCE: ${{ inputs.oidc_audience }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          python3 - <<'PY'
+          # <<< AUTO-GENERATED:BEGIN ocr_quota_check >>>
+          """Check Command Code quota via git-deploy-gateway and auto-label skip-review when exceeded."""
+
+          from __future__ import annotations
+          # --- module: scripts/gate/_oidc_client.py ---
+          """Shared GitHub Actions OIDC token and gateway endpoint helpers (stdlib only)."""
+
+
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+
+          DEFAULT_OIDC_AUDIENCE = "git-deploy-gateway"
+
+
+          def derive_gateway_endpoint(gateway_url: str, suffix: str) -> str:
+              """Normalize a gateway base URL or /deploy endpoint URL to the requested suffix path."""
+              raw = (gateway_url or "").strip()
+              if not raw:
+                  return ""
+              parsed = urllib.parse.urlparse(raw)
+              base_path = parsed.path.rstrip("/")
+              if base_path.endswith("/deploy"):
+                  base_path = base_path[: -len("/deploy")]
+              norm_suffix = "/" + suffix.lstrip("/") if suffix else ""
+              target_path = base_path + norm_suffix
+              return urllib.parse.urlunparse(parsed._replace(path=target_path, query="", fragment=""))
+
+
+          def has_github_oidc_env() -> bool:
+              """Return True when GitHub Actions OIDC request environment variables are present."""
+              return bool(
+                  os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+                  and os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+              )
+
+
+          def fetch_github_oidc_token(
+              audience: str = DEFAULT_OIDC_AUDIENCE,
+              *,
+              timeout: float = 15.0,
+          ) -> str:
+              """Fetch a short-lived GitHub Actions OIDC JWT; return empty string if OIDC env is absent."""
+              req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "").strip()
+              req_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "").strip()
+              if not req_url or not req_token:
+                  return ""
+              aud = (audience or DEFAULT_OIDC_AUDIENCE).strip()
+              sep = "&" if "?" in req_url else "?"
+              full_url = f"{req_url}{sep}audience={urllib.parse.quote(aud, safe='')}"
+              req = urllib.request.Request(
+                  full_url,
+                  method="GET",
+                  headers={
+                      "Authorization": f"Bearer {req_token}",
+                      "Accept": "application/json",
+                      "User-Agent": "ci-templates-oidc-client/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              token = str(data.get("value") or "").strip() if isinstance(data, dict) else ""
+              return token
+
+
+          def resolve_bearer_token(
+              static_token: str,
+              audience: str = DEFAULT_OIDC_AUDIENCE,
+              *,
+              timeout: float = 15.0,
+          ) -> tuple[str, str]:
+              """Return (token, source) where source is 'static', 'oidc', or 'none'."""
+              cleaned = (static_token or "").strip()
+              if cleaned:
+                  return cleaned, "static"
+              oidc_token = fetch_github_oidc_token(audience, timeout=timeout)
+              if oidc_token:
+                  return oidc_token, "oidc"
+              return "", "none"
+          # --- end module: scripts/gate/_oidc_client.py ---
+          import http.client
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from typing import Any
+
+
+          DEFAULT_QUOTA_TIMEOUT_SECONDS = 10.0
+          SKIP_REVIEW_LABEL = "skip-review"
+
+
+          def _sanitize_output_value(value: Any, *, max_len: int = 300) -> str:
+              text = str(value or "")
+              text = re.sub(r"[\r\n\x00]+", " ", text)
+              text = re.sub(r"\s+", " ", text).strip()
+              if len(text) > max_len:
+                  text = text[: max_len - 3].rstrip() + "..."
+              return text
+
+
+          def _write_github_outputs(outputs: dict[str, str], output_path: str | None = None) -> None:
+              target = output_path if output_path is not None else os.environ.get("GITHUB_OUTPUT", "")
+              if not target:
+                  return
+              with open(target, "a", encoding="utf-8") as fh:
+                  for key, val in outputs.items():
+                      fh.write(f"{key}={_sanitize_output_value(val)}\n")
+
+
+          def _format_percent(raw_pct: Any) -> str:
+              if isinstance(raw_pct, bool) or raw_pct is None:
+                  return ""
+              if isinstance(raw_pct, (int, float)):
+                  val = float(raw_pct)
+                  if 0.0 <= val <= 1.0:
+                      val *= 100.0
+                  return f"{val:.1f}%"
+              text = str(raw_pct).strip()
+              if not text:
+                  return ""
+              return text if text.endswith("%") else f"{text}%"
+
+
+          def _extract_window_detail(item: dict[str, Any], fallback_name: str = "") -> tuple[float, bool, str]:
+              name = str(
+                  item.get("window")
+                  or item.get("name")
+                  or item.get("period")
+                  or item.get("type")
+                  or fallback_name
+                  or ""
+              ).strip()
+              raw_pct = None
+              for key in ("used", "percent", "usage_percent", "used_percent", "utilization_percent", "utilization", "ratio"):
+                  if item.get(key) is not None and not isinstance(item.get(key), bool):
+                      raw_pct = item.get(key)
+                      break
+              pct_num = -1.0
+              if isinstance(raw_pct, (int, float)):
+                  pct_num = float(raw_pct) * 100.0 if 0.0 <= float(raw_pct) <= 1.0 else float(raw_pct)
+              else:
+                  try:
+                      if raw_pct is not None:
+                          parsed = float(str(raw_pct).strip().rstrip("%"))
+                          pct_num = parsed * 100.0 if 0.0 <= parsed <= 1.0 else parsed
+                  except ValueError:
+                      pct_num = -1.0
+              pct_str = _format_percent(raw_pct)
+              reset_at = str(
+                  item.get("reset_at")
+                  or item.get("resets_at")
+                  or item.get("reset_time")
+                  or item.get("next_reset")
+                  or ""
+              ).strip()
+              triggered = bool(
+                  item.get("exceeded")
+                  or item.get("triggered")
+                  or item.get("skip_review")
+                  or (pct_num >= 90.0)
+              )
+              parts: list[str] = []
+              if name:
+                  parts.append(name)
+              if pct_str:
+                  parts.append(pct_str)
+              summary = " ".join(parts).strip()
+              if reset_at:
+                  summary = f"{summary} (reset: {reset_at})" if summary else f"reset: {reset_at}"
+              return pct_num, triggered, summary
+
+
+          def format_quota_summary(data: dict[str, Any]) -> str:
+              """Build a concise single-line trigger summary from /ocr/quota-status JSON."""
+              if not isinstance(data, dict):
+                  return "quota threshold exceeded"
+
+              # 1. Check top-level window/percent/reset fields first.
+              _top_pct, _top_trig, top_detail = _extract_window_detail(
+                  {
+                      "window": data.get("triggered_window") or data.get("window") or data.get("period"),
+                      "percent": (
+                          data.get("percent")
+                          if data.get("percent") is not None
+                          else (
+                              data.get("usage_percent")
+                              if data.get("usage_percent") is not None
+                              else (
+                                  data.get("used_percent")
+                                  if data.get("used_percent") is not None
+                                  else data.get("ratio")
+                              )
+                          )
+                      ),
+                      "reset_at": data.get("reset_at") or data.get("resets_at") or data.get("reset_time"),
+                  }
+              )
+
+              # 2. Check structured windows collection (list or dict).
+              window_entries: list[tuple[float, bool, str]] = []
+              raw_windows = data.get("triggered_windows") if data.get("triggered_windows") is not None else data.get("windows")
+              if isinstance(raw_windows, dict):
+                  for wname, wval in raw_windows.items():
+                      if isinstance(wval, dict):
+                          window_entries.append(_extract_window_detail(wval, fallback_name=str(wname)))
+              elif isinstance(raw_windows, list):
+                  for wval in raw_windows:
+                      if isinstance(wval, dict):
+                          window_entries.append(_extract_window_detail(wval))
+              else:
+                  for wname in ("weekly", "monthly"):
+                      if isinstance(data.get(wname), dict):
+                          window_entries.append(_extract_window_detail(data[wname], fallback_name=wname))
+
+              triggered_details = [desc for _pct, trig, desc in window_entries if trig and desc]
+              if triggered_details:
+                  return _sanitize_output_value("; ".join(triggered_details))
+              if top_detail:
+                  return _sanitize_output_value(top_detail)
+              if window_entries:
+                  best = max(window_entries, key=lambda x: x[0])
+                  if best[2]:
+                      return _sanitize_output_value(best[2])
+
+              for key in ("summary", "reason", "message"):
+                  val = str(data.get(key) or "").strip()
+                  if val:
+                      return _sanitize_output_value(val)
+              return "quota threshold exceeded"
+
+
+          def fetch_quota_status(
+              gateway_url: str,
+              oidc_token: str,
+              *,
+              timeout: float = DEFAULT_QUOTA_TIMEOUT_SECONDS,
+          ) -> dict[str, Any]:
+              endpoint = derive_gateway_endpoint(gateway_url, "/ocr/quota-status")
+              if not endpoint:
+                  raise ValueError("Empty quota status endpoint derived from DEPLOY_GATEWAY_URL.")
+              req = urllib.request.Request(
+                  endpoint,
+                  method="GET",
+                  headers={
+                      "Authorization": f"Bearer {oidc_token}",
+                      "Accept": "application/json",
+                      "User-Agent": "ci-templates-ocr-quota-check/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  status = getattr(resp, "status", 200)
+                  if status != 200:
+                      raise ValueError(f"Unexpected HTTP status {status} from /ocr/quota-status.")
+                  raw = resp.read().decode("utf-8", "replace")
+              parsed = json.loads(raw)
+              if not isinstance(parsed, dict):
+                  raise ValueError("Quota status response must be a JSON object.")
+              return parsed
+
+
+          def add_skip_review_label(
+              repo: str,
+              pr_number: str,
+              github_token: str,
+              *,
+              api_base: str = "https://api.github.com",
+              timeout: float = DEFAULT_QUOTA_TIMEOUT_SECONDS,
+          ) -> None:
+              base = (api_base or "https://api.github.com").strip().rstrip("/")
+              url = f"{base}/repos/{repo}/issues/{pr_number}/labels"
+              payload = json.dumps({"labels": [SKIP_REVIEW_LABEL]}).encode("utf-8")
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {github_token}",
+                      "Accept": "application/vnd.github+json",
+                      "Content-Type": "application/json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "ci-templates-ocr-quota-check/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  resp.read()
+
+
+          def run_quota_check(*, timeout: float = DEFAULT_QUOTA_TIMEOUT_SECONDS) -> dict[str, str]:
+              gateway_url = os.environ.get("DEPLOY_GATEWAY_URL", "").strip()
+              oidc_audience = os.environ.get("OIDC_AUDIENCE", "").strip() or DEFAULT_OIDC_AUDIENCE
+              gh_output = os.environ.get("GITHUB_OUTPUT", "")
+
+              def fail_open(warning_msg: str) -> dict[str, str]:
+                  print(f"::warning::{warning_msg}")
+                  result = {"quota_skip": "false", "quota_summary": ""}
+                  _write_github_outputs(result, gh_output)
+                  return result
+
+              if not gateway_url:
+                  return fail_open("DEPLOY_GATEWAY_URL not configured; skipping OCR quota check (fail-open).")
+
+              if not has_github_oidc_env():
+                  return fail_open("GitHub OIDC environment not available; skipping OCR quota check (fail-open).")
+
+              try:
+                  oidc_token = fetch_github_oidc_token(oidc_audience, timeout=timeout)
+              except Exception as exc:
+                  return fail_open(
+                      f"Failed to acquire GitHub OIDC token for OCR quota check ({type(exc).__name__}): {exc}; continuing normally."
+                  )
+
+              if not oidc_token:
+                  return fail_open("Empty GitHub OIDC token returned for OCR quota check; continuing normally.")
+
+              try:
+                  data = fetch_quota_status(gateway_url, oidc_token, timeout=timeout)
+              except (
+                  urllib.error.HTTPError,
+                  urllib.error.URLError,
+                  http.client.HTTPException,
+                  TimeoutError,
+                  OSError,
+                  json.JSONDecodeError,
+                  ValueError,
+              ) as exc:
+                  return fail_open(
+                      f"OCR quota status check failed ({type(exc).__name__}): {exc}; continuing normally (fail-open)."
+                  )
+
+              raw_skip = data.get("skip_review")
+              if raw_skip is not None and not isinstance(raw_skip, bool):
+                  return fail_open(
+                      f"Invalid 'skip_review' field in /ocr/quota-status response ({type(raw_skip).__name__}); continuing normally."
+                  )
+
+              if raw_skip is not True:
+                  summary = format_quota_summary(data) if data else ""
+                  print(f"OCR quota check passed (skip_review=false{f', {summary}' if summary else ''}).")
+                  result = {"quota_skip": "false", "quota_summary": ""}
+                  _write_github_outputs(result, gh_output)
+                  return result
+
+              summary = format_quota_summary(data)
+              print(
+                  f"::notice::Command Code quota exceeded threshold ({summary}); "
+                  f"adding '{SKIP_REVIEW_LABEL}' label and skipping AI review for this run."
+              )
+              result = {"quota_skip": "true", "quota_summary": summary}
+              _write_github_outputs(result, gh_output)
+
+              gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+              gh_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+              pr_number = os.environ.get("PR_NUMBER", "").strip()
+              api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").strip() or "https://api.github.com"
+
+              if not (gh_token and gh_repo and pr_number):
+                  print(
+                      "::warning::Missing GITHUB_TOKEN, GITHUB_REPOSITORY, or PR_NUMBER; "
+                      f"skipping '{SKIP_REVIEW_LABEL}' PR labeling (AI review will still be skipped for this run)."
+                  )
+                  return result
+
+              try:
+                  add_skip_review_label(gh_repo, pr_number, gh_token, api_base=api_base, timeout=timeout)
+                  print(f"Added '{SKIP_REVIEW_LABEL}' label to {gh_repo}#{pr_number}.")
+              except (
+                  urllib.error.HTTPError,
+                  urllib.error.URLError,
+                  http.client.HTTPException,
+                  TimeoutError,
+                  OSError,
+                  ValueError,
+              ) as exc:
+                  print(
+                      f"::warning::Failed to add '{SKIP_REVIEW_LABEL}' label to {gh_repo}#{pr_number} "
+                      f"({type(exc).__name__}): {exc}; AI review will still be skipped for this run."
+                  )
+              return result
+
+
+          def main() -> int:
+              run_quota_check()
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          # <<< AUTO-GENERATED:END ocr_quota_check >>>
+          PY
+
       - name: Validate OCR secrets
         id: ocr_secrets
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_quota_check.outputs.quota_skip != 'true' }}
         env:
           HAS_URL: ${{ secrets.OCR_LLM_URL != '' }}
           HAS_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN != '' }}
@@ -1886,7 +2292,7 @@ jobs:
       - name: Write internal workflow review rule
         id: ocr_rule
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_quota_check.outputs.quota_skip != 'true' && steps.ocr_secrets.outcome == 'success' }}
         env:
           CI_TEMPLATES_REPO: ${{ vars.CI_TEMPLATES_REPO || 'wmgylc/ci-templates' }}
           OCR_REVIEW_SCOPE: ${{ inputs.ocr_review_scope }}
@@ -1994,7 +2400,7 @@ jobs:
       - name: Write fast static log rules script
         id: fast_log_rules_script
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && ((steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success') || contains(github.event.pull_request.labels.*.name, 'skip-review')) }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && ((steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success') || contains(github.event.pull_request.labels.*.name, 'skip-review') || steps.ocr_quota_check.outputs.quota_skip == 'true') }}
         run: |
           # <<< AUTO-GENERATED:BEGIN fast_log_rules >>>
           cat <<'FAST_LOG_RULES_EOF' > "$RUNNER_TEMP/fast_log_rules.py"
@@ -2812,7 +3218,7 @@ jobs:
       - name: Run deterministic static rules (open-code-review engine)
         id: static_rules_run
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.fast_log_rules_script.outcome == 'success' && ((inputs.ocr_engine == 'open-code-review' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success') || contains(github.event.pull_request.labels.*.name, 'skip-review')) }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && steps.fast_log_rules_script.outcome == 'success' && ((inputs.ocr_engine == 'open-code-review' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success') || contains(github.event.pull_request.labels.*.name, 'skip-review') || steps.ocr_quota_check.outputs.quota_skip == 'true') }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -2830,7 +3236,7 @@ jobs:
       - name: Write fast direct review script
         id: fast_review_script
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_quota_check.outputs.quota_skip != 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' }}
         run: |
           # <<< AUTO-GENERATED:BEGIN fast_review >>>
           cat <<'FAST_REVIEW_EOF' > "$RUNNER_TEMP/fast_review.py"
@@ -4588,7 +4994,7 @@ jobs:
       - name: Run fast static rules and direct review
         id: fast_review_run
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' && steps.fast_review_script.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine != 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_quota_check.outputs.quota_skip != 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.fast_log_rules_script.outcome == 'success' && steps.fast_review_script.outcome == 'success' }}
         env:
           OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
           OCR_LLM_AUTH_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
@@ -4651,7 +5057,7 @@ jobs:
       - name: Resolve OCR auth for OpenCodeReview
         id: ocr_legacy_auth
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_quota_check.outputs.quota_skip != 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' }}
         env:
           STATIC_OCR_URL: ${{ secrets.OCR_LLM_URL }}
           STATIC_OCR_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
@@ -4701,7 +5107,7 @@ jobs:
       - name: Run OpenCodeReview
         id: ocr_run
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.ocr_legacy_auth.outcome == 'success' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_quota_check.outputs.quota_skip != 'true' && steps.ocr_secrets.outcome == 'success' && steps.ocr_rule.outcome == 'success' && steps.ocr_legacy_auth.outcome == 'success' }}
         uses: alibaba/open-code-review@v1.14.15
         with:
           llm_url: ${{ env.RESOLVED_OCR_LLM_URL }}
@@ -4724,7 +5130,7 @@ jobs:
       - name: Enforce OCR severity gate
         id: ocr_gate
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_run.outcome == 'success' && inputs.ocr_fail_severities != '' }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && inputs.ocr_engine == 'open-code-review' && github.event_name == 'pull_request' && steps.diff_guard.outputs.has_diff == 'true' && !contains(github.event.pull_request.labels.*.name, 'skip-review') && steps.ocr_quota_check.outputs.quota_skip != 'true' && steps.ocr_run.outcome == 'success' && inputs.ocr_fail_severities != '' }}
         env:
           FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
         run: |
@@ -4808,15 +5214,21 @@ jobs:
       - name: Post skip-review audit notice and sticky PR comment
         id: skip_review_notice
         continue-on-error: true
-        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'skip-review') }}
+        if: ${{ steps.diff_guard.outcome == 'success' && !inputs.light_mode && inputs.ocr_enabled && github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'skip-review') || steps.ocr_quota_check.outputs.quota_skip == 'true') }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           STATIC_RULES_OUT: ${{ steps.static_rules_run.outcome }}
           HAS_DIFF: ${{ steps.diff_guard.outputs.has_diff }}
+          QUOTA_SKIP: ${{ steps.ocr_quota_check.outputs.quota_skip }}
+          QUOTA_SUMMARY: ${{ steps.ocr_quota_check.outputs.quota_summary }}
         run: |
-          echo "::notice::PR 带有 skip-review 标签：本次已跳过 AI 代码审查（test、diff_guard 与 fast_log_rules 静态安全检查仍已执行）。注意该标签具有粘性，后续推送提交仍会跳过 AI 审查，用完请及时移除。"
+          if [ "$QUOTA_SKIP" = "true" ]; then
+            echo "::notice::Command Code 配额超限（${QUOTA_SUMMARY:-超过阈值}）：已自动添加 skip-review 标签并在本次同步跳过 AI 代码审查（test、diff_guard 与 fast_log_rules 静态安全检查仍已执行）。"
+          else
+            echo "::notice::PR 带有 skip-review 标签：本次已跳过 AI 代码审查（test、diff_guard 与 fast_log_rules 静态安全检查仍已执行）。注意该标签具有粘性，后续推送提交仍会跳过 AI 审查，用完请及时移除。"
+          fi
           python3 - <<'SKIP_REVIEW_EOF'
           import json
           import os
@@ -4833,6 +5245,8 @@ jobs:
           pr_number = os.environ.get("PR_NUMBER", "").strip()
           static_out = os.environ.get("STATIC_RULES_OUT", "").strip()
           has_diff = os.environ.get("HAS_DIFF", "").strip()
+          quota_skip = os.environ.get("QUOTA_SKIP", "").strip() == "true"
+          quota_summary = os.environ.get("QUOTA_SUMMARY", "").strip()
           if not (token and repo and pr_number):
               raise SystemExit(0)
 
@@ -4886,13 +5300,23 @@ jobs:
               else ("已跳过 AI 审查（无代码 diff）" if has_diff != "true" else "已跳过 AI 审查（静态检查已执行）")
           )
           lines = [MARKER, *hidden_tags]
-          lines.extend([
-              f"### 快速代码审查：{status_text}",
-              "",
-              "- 本次 PR 带有 `skip-review` 标签，已跳过 AI 代码审查（LLM）。",
-              "- 基础测试（`test`）、差异门禁（`diff_guard`）及零 LLM 确定性静态检查（`fast_log_rules`）仍已执行。",
-              "- **提醒**：`skip-review` 标签具有粘性，对后续推送的提交持续生效，请在处理完成后及时移除。",
-          ])
+          if quota_skip:
+              detail = f"（{quota_summary}）" if quota_summary else ""
+              lines.extend([
+                  f"### 快速代码审查：{status_text}",
+                  "",
+                  f"- 检测到 Command Code 配额已超过阈值{detail}，已自动添加 `skip-review` 标签并在本次同步跳过 AI 代码审查（LLM）。",
+                  "- 基础测试（`test`）、差异门禁（`diff_guard`）及零 LLM 确定性静态检查（`fast_log_rules`）仍已执行。",
+                  "- **提醒**：`skip-review` 标签具有粘性，配额恢复后如需重新触发 AI 审查，请移除该标签或推送新提交。",
+              ])
+          else:
+              lines.extend([
+                  f"### 快速代码审查：{status_text}",
+                  "",
+                  "- 本次 PR 带有 `skip-review` 标签，已跳过 AI 代码审查（LLM）。",
+                  "- 基础测试（`test`）、差异门禁（`diff_guard`）及零 LLM 确定性静态检查（`fast_log_rules`）仍已执行。",
+                  "- **提醒**：`skip-review` 标签具有粘性，对后续推送的提交持续生效，请在处理完成后及时移除。",
+              ])
           comment_body = "\n".join(lines) + "\n"
           try:
               if sticky_id is not None:
@@ -4909,6 +5333,8 @@ jobs:
         env:
           OCR_ENGINE: ${{ inputs.ocr_engine }}
           SKIP_REVIEW: ${{ contains(github.event.pull_request.labels.*.name, 'skip-review') }}
+          QUOTA_SKIP: ${{ steps.ocr_quota_check.outputs.quota_skip }}
+          QUOTA_SUMMARY: ${{ steps.ocr_quota_check.outputs.quota_summary }}
           HAS_DIFF: ${{ steps.diff_guard.outputs.has_diff }}
           OCR_SECRETS_OUT: ${{ steps.ocr_secrets.outcome }}
           OCR_RULE_OUT: ${{ steps.ocr_rule.outcome }}
@@ -4921,7 +5347,10 @@ jobs:
           OCR_GATE_OUT: ${{ steps.ocr_gate.outcome }}
           FAIL_SEVS: ${{ inputs.ocr_fail_severities }}
         run: |
-          if [ "$SKIP_REVIEW" = "true" ]; then
+          if [ "$SKIP_REVIEW" = "true" ] || [ "$QUOTA_SKIP" = "true" ]; then
+            if [ "$QUOTA_SKIP" = "true" ]; then
+              echo "OCR gate mode: auto-skipped due to quota threshold (${QUOTA_SUMMARY:-quota exceeded})"
+            fi
             if [ "$HAS_DIFF" != "true" ]; then
               echo "result=skipped" >> "$GITHUB_OUTPUT"
             elif [ "$FAST_RULES_SCRIPT_OUT" = "success" ] && [ "$STATIC_RULES_OUT" = "success" ]; then
