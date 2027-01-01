@@ -138,12 +138,12 @@ on:
         description: "LLM model passed to Open Code Review."
         required: false
         type: string
-        default: "commandcode/deepseek/deepseek-v4.1-flash"
+        default: "group/dsv4.1-256k"
       ocr_critic_model:
         description: "Secondary critic LLM model for adversarial verification of blocking findings (empty or 'off' disables)."
         required: false
         type: string
-        default: "commandcode/zai-org/GLM-5.3"
+        default: "group/dsv4.1-256k"
       ocr_language:
         description: "Review comment language."
         required: false
@@ -3374,8 +3374,8 @@ jobs:
           IDENT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b")
           ENV_STOPWORDS = {"TRUE", "FALSE", "NONE", "NULL", "HTTP", "HTTPS", "JSON", "YAML", "UTF8", "PATH", "HOME", "TERM", "USER"}
 
-          DEFAULT_MODEL = "commandcode/deepseek/deepseek-v4.1-flash"
-          DEFAULT_CRITIC_MODEL = "commandcode/zai-org/GLM-5.3"
+          DEFAULT_MODEL = "group/dsv4.1-256k"
+          DEFAULT_CRITIC_MODEL = "group/dsv4.1-256k"
           CRITIC_DISABLED_VALUES = {"", "none", "off", "false", "disabled"}
           DEFAULT_MAX_CONTEXT_CHARS = 8000
           DEFAULT_MAX_FOLLOWUP_CHARS = 12000
@@ -5005,7 +5005,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          OCR_MODEL: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash' || inputs.ocr_model == 'deepseek/deepseek-v4.1-flash') && 'commandcode/deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
+          OCR_MODEL: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash' || inputs.ocr_model == 'deepseek/deepseek-v4.1-flash' || inputs.ocr_model == 'commandcode/deepseek/deepseek-v4.1-flash') && 'group/dsv4.1-256k' || inputs.ocr_model }}
           OCR_CRITIC_MODEL: ${{ inputs.ocr_critic_model }}
           OCR_CONCURRENCY: ${{ inputs.ocr_review_concurrency }}
           OCR_REASONING_EFFORT: ${{ inputs.ocr_reasoning_effort }}
@@ -5112,7 +5112,7 @@ jobs:
         with:
           llm_url: ${{ env.RESOLVED_OCR_LLM_URL }}
           llm_auth_token: ${{ env.RESOLVED_OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash' || inputs.ocr_model == 'deepseek/deepseek-v4.1-flash') && 'commandcode/deepseek/deepseek-v4.1-flash' || inputs.ocr_model }}
+          llm_model: ${{ (inputs.ocr_model == '' || inputs.ocr_model == 'z-ai/glm-5.3-flash' || inputs.ocr_model == 'deepseek/deepseek-v4.1-flash' || inputs.ocr_model == 'commandcode/deepseek/deepseek-v4.1-flash') && 'group/dsv4.1-256k' || inputs.ocr_model }}
           llm_use_anthropic: "false"
           llm_timeout: ${{ inputs.ocr_llm_timeout }}
           llm_extra_body: ${{ inputs.ocr_extra_body }}
